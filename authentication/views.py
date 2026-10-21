@@ -16905,7 +16905,7 @@ def My_horoscope_generate(request, user_profile_id, filename="Horoscope_withbirt
                         <table class="header">
                             <tr>
                                 <td style="text-align:right; padding:0 0 2px 0;">
-                                    <p style="font-size:11px; font-weight:700; color:#8B0000; margin:0;">Profile ID: {user_profile_id}</p>
+                                    <p style="font-size:11px; font-weight:700; color:#8B0000; margin:0;">{user_profile_id}</p>
                                 </td>
                             </tr>
                             <tr>
@@ -18175,7 +18175,7 @@ table.upload-horo-image {{
                         <table class="header">
                             <tr>
                                 <td style="text-align:right; padding:0 0 2px 0;">
-                                    <p style="font-size:11px; font-weight:700; color:#8B0000; margin:0;">Profile ID: {user_profile_id}</p>
+                                    <p style="font-size:11px; font-weight:700; color:#8B0000; margin:0;">{user_profile_id}</p>
                                 </td>
                             </tr>
                             <tr>
@@ -23098,7 +23098,7 @@ def New_horoscope_color(request, user_profile_id, my_profile_id, filename="Horos
                         <table class="header">
                             <tr>
                                 <td style="text-align:right; padding:0 0 2px 0;">
-                                    <p style="font-size:11px; font-weight:700; color:#8B0000; margin:0;">Profile ID: {user_profile_id}</p>
+                                    <p style="font-size:11px; font-weight:700; color:#8B0000; margin:0;">{user_profile_id}</p>
                                 </td>
                             </tr>
                             <tr>
@@ -24067,7 +24067,7 @@ table.compat-note-table {{
                         <table class="header">
                             <tr>
                                 <td style="text-align:right; padding:0 0 2px 0;">
-                                    <p style="font-size:11px; font-weight:700; color:#8B0000; margin:0;">Profile ID: {user_profile_id}</p>
+                                    <p style="font-size:11px; font-weight:700; color:#8B0000; margin:0;">{user_profile_id}</p>
                                 </td>
                             </tr>
                             <tr>

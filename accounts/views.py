@@ -5486,6 +5486,9 @@ def get_bulk_action_logs(from_profile_id, to_profile_ids):
         "match_compatability_without_horo": "mc",
         "match_compatability_without_horo_black": "mc"
     }
+    for _k, _code in ADMIN_HOME_MATCH_LOG_CODES.items():
+        format_short_map["match_" + _k] = _code
+        format_short_map["match_" + _k + "_black"] = _code
     action_short_map = {
         "print":"prnt",
         "whatsapp":"whts",
@@ -11349,6 +11352,257 @@ class AdminProfilePDFView(APIView):
 
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# INTIMATION format (Matching Profile) – format key: "match_intimation"
+# One combined PDF for ALL selected profiles:
+#   Page 1  : Member details (profile_to) + matching stars (one card per star)
+#   Page 2+ : Only the selected profiles (basic details)
+#   Last    : Disclaimer
+# This is completely separate from the other Matching Profile formats.
+# ─────────────────────────────────────────────────────────────────────────────
+INTIMATION_FORMAT_KEY = "match_intimation"
+
+
+def _intimation_profile_row(profile_id):
+    """Basic details of one selected profile for the Intimation table."""
+    login = models.Registration1.objects.filter(ProfileId=profile_id).first()
+    if not login:
+        return None
+
+    edu = models.ProfileEduDetails.objects.filter(profile_id=profile_id).first()
+    family = models.ProfileFamilyDetails.objects.filter(profile_id=profile_id).first()
+    horo = models.ProfileHoroscope.objects.filter(profile_id=profile_id).first()
+
+    # Star
+    star = "N/A"
+    if horo and horo.birthstar_name and str(horo.birthstar_name).isdigit():
+        star = models.BirthStar.objects.filter(id=horo.birthstar_name).values_list('star', flat=True).first() or "N/A"
+
+    # Age
+    try:
+        age = calculate_age(login.Profile_dob) if login.Profile_dob else "N/A"
+    except Exception:
+        age = "N/A"
+
+    # Education (same logic as the other formats: highest education + field of study)
+    education = "N/A"
+    income = "N/A"
+    if edu:
+        highest_education = ""
+        if edu.highest_education:
+            highest_education = models.EducationLevel.objects.filter(
+                row_id=edu.highest_education).values_list('EducationLevel', flat=True).first() or ""
+        field_of_study = ""
+        if edu.field_ofstudy:
+            field_of_study = models.Profilefieldstudy.objects.filter(
+                id=edu.field_ofstudy).values_list('field_of_study', flat=True).first() or ""
+        education = (highest_education + ' ' + field_of_study).strip() or (edu.about_edu or "N/A")
+
+        # Annual income (same logic as the other formats)
+        actual_income = str(edu.actual_income).strip() if edu.actual_income is not None else ""
+        annual_income_id = edu.anual_income
+        if not actual_income or actual_income in ("", "~", "None"):
+            if annual_income_id and str(annual_income_id).isdigit():
+                income = models.AnnualIncome.objects.filter(
+                    id=int(annual_income_id)).values_list('income', flat=True).first() or "N/A"
+        else:
+            income = actual_income
+
+    father_occupation = (family.father_occupation if family and family.father_occupation else "N/A")
+
+    return {
+        "user_id": login.ProfileId,
+        "name": login.Profile_name or "N/A",
+        "star": star,
+        "age": age,
+        "education": education,
+        "income": income,
+        "father_occupation": father_occupation,
+    }
+
+
+def build_intimation_response(request, profile_ids_list, profile_to, action, username):
+    """Build the single combined Intimation PDF and return the HTTP response."""
+    if not profile_to:
+        return JsonResponse({"status": "error", "message": "profile_to is required"}, status=400)
+
+    login_my = models.Registration1.objects.filter(ProfileId=profile_to).first()
+    horoscope_my = models.ProfileHoroscope.objects.filter(profile_id=profile_to).first()
+    if not login_my:
+        return JsonResponse({"status": "error", "message": f"profile_to {profile_to} not found"}, status=404)
+
+    # ── Member's birth star ────────────────────────────────────────────────
+    birth_star_name = "N/A"
+    star_cards = []
+    if horoscope_my:
+        if horoscope_my.birthstar_name and str(horoscope_my.birthstar_name).isdigit():
+            birth_star_name = models.BirthStar.objects.filter(
+                id=horoscope_my.birthstar_name).values_list('star', flat=True).first() or "N/A"
+
+        # ── Matching stars: ONE card per star (never combined) ─────────────
+        try:
+            porutham_data = models.MatchingStarPartner.get_matching_stars_pdf(
+                horoscope_my.birth_rasi_name, horoscope_my.birthstar_name, login_my.Gender
+            )
+            # Optional: star_only=true -> show only the Star (no Rasi), each star once
+            # with its highest count. Default (not sent) = Rasi + Star as before.
+            star_only = str(request.query_params.get('star_only', '')).strip().lower() in ('1', 'true', 'yes')
+            seen_stars = set()
+            for key in ("9 Poruthams", "8 Poruthams", "7 Poruthams", "6 Poruthams", "5 Poruthams"):
+                for item in (porutham_data.get(key) or []):
+                    star_name = item.get('matching_starname')
+                    if not star_name:
+                        continue
+                    if star_only:
+                        # groups run 9 -> 5, so the first time a star appears is its highest count
+                        if star_name in seen_stars:
+                            continue
+                        seen_stars.add(star_name)
+                        star_cards.append({
+                            "star": star_name,
+                            "rasi": "",
+                            "count": item.get('match_count'),
+                        })
+                        continue
+                    rasi_name = item.get('matching_rasiname')
+                    star_cards.append({
+                        "star": star_name,
+                        "rasi": get_primary_sign(rasi_name) if rasi_name else "",
+                        "count": item.get('match_count'),
+                    })
+        except Exception as e:
+            print(f"[Intimation] matching stars error for {profile_to}: {str(e)}")
+
+    # ── Selected profiles only (keeps the order the user selected) ─────────
+    profiles = []
+    errors = []
+    for pid in profile_ids_list:
+        try:
+            row = _intimation_profile_row(pid)
+            if row:
+                profiles.append(row)
+            else:
+                errors.append(pid)
+        except Exception as e:
+            print(f"[Intimation] error for profile {pid}: {str(e)}")
+            errors.append(pid)
+
+    if not profiles:
+        return JsonResponse({"status": "error", "message": "No valid profiles found for the selected ids"}, status=400)
+
+    context_data = {
+        "member": {
+            "name": login_my.Profile_name,
+            "profile_id": login_my.ProfileId,
+            "birth_star": birth_star_name,
+        },
+        "total_matching": len(profiles),
+        "generated_on": timezone.localtime(timezone.now()).strftime("%d-%b-%Y %I:%M %p"),
+        "star_cards": star_cards,
+        "profiles": profiles,
+    }
+
+    # ── Render PDF (weasyprint is imported lazily, same as other formats) ──
+    try:
+        from weasyprint import HTML, CSS
+        font_path = os.path.join(settings.BASE_DIR, "fonts", "NotoSansTamil.ttf")
+        font_face_css = ""
+        if os.path.exists(font_path):
+            font_face_css = f"""
+            @font-face {{
+                font-family: 'Noto Sans Tamil';
+                src: url('file://{font_path}');
+            }}
+            body, p, td, th, span, div {{
+                font-family: 'Noto Sans Tamil', Arial, sans-serif !important;
+            }}
+            """
+        html_string = render_to_string("intimation_matching.html", context_data)
+        pdf_buffer = io.BytesIO()
+        HTML(string=html_string, base_url=request.build_absolute_uri('/')).write_pdf(
+            pdf_buffer,
+            stylesheets=[CSS(string=font_face_css)] if font_face_css else []
+        )
+        pdf_bytes = pdf_buffer.getvalue()
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return JsonResponse({"status": "error", "message": str(e)}, status=500)
+
+    # ── Logs (same pattern as the other Matching Profile formats) ──────────
+    for row in profiles:
+        try:
+            existing_logs = AdminPrintLogs.objects.filter(
+                profile_id=profile_to,
+                sentprofile_id=row["user_id"],
+                action_type=action,
+                format_type=INTIMATION_FORMAT_KEY,
+                status=1
+            )
+            if existing_logs.exists():
+                existing_logs.update(updated_at=timezone.now())
+            else:
+                AdminPrintLogs.objects.create(
+                    profile_id=profile_to,
+                    sentprofile_id=row["user_id"],
+                    action_type=action,
+                    format_type=INTIMATION_FORMAT_KEY,
+                    sent_date=timezone.now(),
+                    updated_at=timezone.now(),
+                    status=1
+                )
+        except Exception as e:
+            print(f"[Intimation] log error for {row['user_id']}: {str(e)}")
+
+    if action == 'print':
+        try:
+            save_print_job_unique(
+                profile_to=profile_to,
+                ids_list=[r["user_id"] for r in profiles],
+                pdf_format=INTIMATION_FORMAT_KEY,
+                mode='Manual',
+                owner_name=username,
+            )
+        except Exception as e:
+            print(f"[PrintDashboard] Failed to save: {str(e)}")
+
+    if action == 'email':
+        # Same behaviour as the other Matching Profile formats
+        try:
+            if login_my.EmailId:
+                subject = "Matched Profiles PDF"
+                body = "Dear User,\nPlease find the attached PDF for the matched profiles.\n\nRegards,\nVysyamala Team"
+                email = EmailMessage(subject, body, settings.DEFAULT_FROM_EMAIL, [login_my.EmailId])
+                email.attach('MatchedProfiles.pdf', pdf_bytes, 'application/pdf')
+                # email.send()
+                return JsonResponse({"status": "success", "message": "PDF emailed successfully."})
+            return JsonResponse({"status": "Failed", "message": "No email address is associated with this profile. Please add one."})
+        except Exception as e:
+            print(f"Email Error :{str(e)}")
+
+    response = HttpResponse(pdf_bytes, content_type='application/pdf')
+    response['Content-Disposition'] = f'inline; filename="Intimation_{profile_to}.pdf"'
+    return response
+
+
+# Admin-home print formats made available in the Matching Profile page.
+# Match keys: "match_<key>" (color) and "match_<key>_black" (black).
+ADMIN_HOME_MATCH_TEMPLATES = {
+    "withoutcontact":     ("without_contact.html",       "without_contact_black.html"),
+    "withoutaddress":     ("without_address.html",       "without_address_black.html"),
+    "withaddress":        ("with_address.html",          "with_address_black.html"),
+    "withonlystar":       ("with_star_list.html",        "with_star_list_black.html"),
+    "withcontactonly":    ("with_contact_only.html",     "with_contact_only_black.html"),
+    "withoutcontactonly": ("without_contact_only.html",  "without_contact_only_black.html"),
+    "withaddressshort":   ("with_address_short.html",    "with_address_short_black.html"),
+}
+ADMIN_HOME_MATCH_LOG_CODES = {
+    "withoutcontact": "wc", "withoutaddress": "woa", "withaddress": "wa",
+    "withonlystar": "os", "withcontactonly": "wco", "withoutcontactonly": "woco",
+    "withaddressshort": "was",
+}
+
+
 class AdminMatchProfilePDFView(APIView):
     def get(self, request, profile_ids=None, pdf_format=None, profile_to=None, action_type=None, username=None):
         # Prefer path params; fall back to query params for flexibility
@@ -11366,6 +11620,11 @@ class AdminMatchProfilePDFView(APIView):
             return JsonResponse({"status": "error", "message": "profile_id is required"}, status=400)
         elif not format_type:
             return JsonResponse({"status": "error", "message": "format is required"}, status=400)
+
+        # ── INTIMATION: separate combined-PDF flow (does not touch other formats) ──
+        if format_type == INTIMATION_FORMAT_KEY:
+            _ids = list(dict.fromkeys(pid.strip() for pid in profile_ids.split(',') if pid.strip()))
+            return build_intimation_response(request, _ids, profile_to, action, username)
 
         # ── LANG support (same as AdminProfilePDFView) ─────────────────────────
         LANG = request.GET.get("lang", "english").lower()
@@ -11392,8 +11651,9 @@ class AdminMatchProfilePDFView(APIView):
         }
         # ───────────────────────────────────────────────────────────────────────
 
-        profile_ids_list = [pid.strip() for pid in profile_ids.split(',') if pid.strip()]
+        profile_ids_list = list(dict.fromkeys(pid.strip() for pid in profile_ids.split(',') if pid.strip()))
         pdf_merger = PdfMerger()
+        individual_pdfs = []  # (profile_id, pdf bytes) -> used for ZIP download
         errors = []
 
         for profile_id in profile_ids_list:
@@ -11591,6 +11851,15 @@ class AdminMatchProfilePDFView(APIView):
                         horoscope_content_admin = "empty"
                 else:
                     horoscope_content_admin = "empty"
+
+                horoscope_original_only = "empty"
+                if horoscope_data.horoscope_file:
+                    _orig_url = horoscope_data.horoscope_file.url
+                    if is_valid_file(_orig_url):
+                        if _orig_url.lower().endswith(('.png', '.jpg', '.jpeg', '.gif')):
+                            horoscope_original_only = f'<img src="{_orig_url}" alt="Horoscope Image" style="width: 400px; height: 430px; display: block; margin: 0 auto;">'
+                        else:
+                            horoscope_original_only = f'<a href="{_orig_url}" download>Download Horoscope File</a>'
 
                 birthstar = safe_get_value(models.BirthStar, 'id', horoscope_data.birthstar_name, 'star')
                 birth_rasi = get_primary_sign(safe_get_value(models.Rasi, 'id', horoscope_data.birth_rasi_name, 'name'))
@@ -11827,6 +12096,7 @@ class AdminMatchProfilePDFView(APIView):
                     "profession": profession,
                     "horoscope_content": horoscope_content,
                     "horoscope_content_admin": horoscope_content_admin,
+                    "horoscope_original_only": horoscope_original_only,
                     "horo_hint": horo_hint,
                     "rasi_kattam_data": rasi_kattam_data,
                     "amsa_kattam_data": amsa_kattam_data,
@@ -11854,6 +12124,9 @@ class AdminMatchProfilePDFView(APIView):
                     "whatsapp_link_profile": "whatsapp_profile.html",
                     "whatsapp_link_profile_img": "whatsapp_profile.html"
                 }
+                for _k, (_tpl_color, _tpl_black) in ADMIN_HOME_MATCH_TEMPLATES.items():
+                    template_map["match_" + _k] = _tpl_color
+                    template_map["match_" + _k + "_black"] = _tpl_black
 
                 if format_type not in template_map:
                     return JsonResponse({"status": "error", "message": "Invalid format"}, status=400)
@@ -11880,6 +12153,7 @@ class AdminMatchProfilePDFView(APIView):
                     stylesheets=[CSS(string=font_face_css)] if font_face_css else []
                 )
                 pdf_buffer.seek(0)
+                individual_pdfs.append((profile_id, pdf_buffer.getvalue()))
                 pdf_merger.append(pdf_buffer)
 
                 try:
@@ -11920,15 +12194,6 @@ class AdminMatchProfilePDFView(APIView):
 
         if action == 'print' and format_type not in ("whatsapp_link_profile", "whatsapp_link_profile_img"):
             try:
-                encoded_ids = urllib.parse.quote(profile_ids, safe='')
-                generated_url = (
-                    f"https://app.vysyamala.com/api/admin-match-pdf-with-format/"
-                    f"?action_type=print"
-                    f"&pdf_format={urllib.parse.quote(format_type)}"
-                    f"&profile_ids={encoded_ids}"
-                    f"&profile_to={urllib.parse.quote(profile_to)}"
-                )
-
                 owner_name = None
                 try:
                     owner_login = models.LoginDetails.objects.filter(ProfileId=profile_to).first()
@@ -11937,15 +12202,12 @@ class AdminMatchProfilePDFView(APIView):
                 except Exception:
                     pass
 
-                PrintDashboard.objects.create(
-                    profile_id=profile_to,
-                    owner_name=username,
-                    mode='Manual',
-                    match_count=len(profile_ids_list),
-                    print_url=generated_url,
+                save_print_job_unique(
+                    profile_to=profile_to,
+                    ids_list=profile_ids_list,
                     pdf_format=format_type,
-                    profile_ids=profile_ids,
-                    status=PrintDashboard.STATUS_PENDING,
+                    mode='Manual',
+                    owner_name=username,
                 )
             except Exception as e:
                 print(f"[PrintDashboard] Failed to save: {str(e)}")
@@ -11970,6 +12232,17 @@ class AdminMatchProfilePDFView(APIView):
                 except Exception as e:
                     print(f"Email Error :{str(e)}")
                     pass
+            elif len(individual_pdfs) > 1:
+                # Multiple profiles selected -> one separate PDF per profile inside one ZIP
+                import zipfile
+                zip_buffer = io.BytesIO()
+                with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+                    for pid, pdf_bytes in individual_pdfs:
+                        zf.writestr(f"Profile_{pid}.pdf", pdf_bytes)
+                zip_buffer.seek(0)
+                response = HttpResponse(zip_buffer.read(), content_type='application/zip')
+                response['Content-Disposition'] = 'attachment; filename="MatchedProfiles.zip"'
+                return response
             else:
                 response = HttpResponse(merged_pdf.read(), content_type='application/pdf')
                 response['Content-Disposition'] = 'inline; filename="MatchedProfiles.pdf"'
@@ -18954,6 +19227,55 @@ from .serializers import PrintDashboardSerializer
 # ------------------------------------------------------------------
 # 1.  CREATE  –  called when admin presses "Send Selected (Print)"
 # ------------------------------------------------------------------
+def save_print_job_unique(profile_to, ids_list, pdf_format, mode, owner_name, created_by=None):
+    """
+    Create a PrintDashboard job with unique profile ids.
+    If a pending job already exists today for the same owner + format,
+    the new ids are merged into it (no duplicate row / duplicate profiles).
+    """
+    import datetime
+    existing = PrintDashboard.objects.filter(
+        profile_id=profile_to,
+        date=datetime.date.today(),
+        pdf_format=pdf_format,
+        status=PrintDashboard.STATUS_PENDING,
+        is_deleted=False,
+    ).order_by('-created_at').first()
+
+    merged = list(ids_list)
+    if existing:
+        old_ids = [p.strip() for p in (existing.profile_ids or '').split(',') if p.strip()]
+        merged = list(dict.fromkeys(old_ids + merged))
+
+    ids_str = ','.join(merged)
+    print_url = (
+        f"https://app.vysyamala.com/api/admin-match-pdf-with-format/"
+        f"?action_type=print"
+        f"&pdf_format={urllib.parse.quote(pdf_format)}"
+        f"&profile_ids={urllib.parse.quote(ids_str, safe='')}"
+        f"&profile_to={urllib.parse.quote(profile_to)}"
+    )
+
+    if existing:
+        existing.profile_ids = ids_str
+        existing.match_count = len(merged)
+        existing.print_url = print_url
+        existing.save()
+        return existing
+
+    return PrintDashboard.objects.create(
+        profile_id=profile_to,
+        owner_name=owner_name,
+        mode=mode,
+        match_count=len(merged),
+        print_url=print_url,
+        pdf_format=pdf_format,
+        profile_ids=ids_str,
+        status=PrintDashboard.STATUS_PENDING,
+        created_by=created_by,
+    )
+
+
 class PrintDashboardCreateView(APIView):
 
 
@@ -18970,16 +19292,6 @@ class PrintDashboardCreateView(APIView):
         if not pdf_format:
             return JsonResponse({'status': 'error', 'message': 'pdf_format is required'}, status=400)
 
-        # Build the same URL that the existing view already handles
-        encoded_ids = urllib.parse.quote(profile_ids, safe='')
-        print_url = (
-            f"https://app.vysyamala.com/api/admin-match-pdf-with-format/"
-            f"?action_type=print"
-            f"&pdf_format={urllib.parse.quote(pdf_format)}"
-            f"&profile_ids={encoded_ids}"
-            f"&profile_to={urllib.parse.quote(profile_to)}"
-        )
-
         # Resolve owner name from LoginDetails
         owner_name = None
         try:
@@ -18989,19 +19301,15 @@ class PrintDashboardCreateView(APIView):
         except Exception:
             pass
 
-        ids_list    = [p.strip() for p in profile_ids.split(',') if p.strip()]
-        match_count = len(ids_list)
+        ids_list = list(dict.fromkeys(p.strip() for p in profile_ids.split(',') if p.strip()))
 
-        record = PrintDashboard.objects.create(
-            profile_id  = profile_to,
-            owner_name  = owner_name,
-            mode        = mode,
-            match_count = match_count,
-            print_url   = print_url,
-            pdf_format  = pdf_format,
-            profile_ids = profile_ids,
-            status      = PrintDashboard.STATUS_PENDING,
-            created_by  = getattr(request.user, 'username', None),
+        record = save_print_job_unique(
+            profile_to=profile_to,
+            ids_list=ids_list,
+            pdf_format=pdf_format,
+            mode=mode,
+            owner_name=owner_name,
+            created_by=getattr(request.user, 'username', None),
         )
 
         return JsonResponse({
@@ -19078,6 +19386,10 @@ class PrintDashboardListView(APIView):
                 pass
         if status_f in (PrintDashboard.STATUS_PENDING, PrintDashboard.STATUS_COMPLETED):
             qs = qs.filter(status=status_f)
+        # Show each profile only once (latest record per profile_id)
+        from django.db.models import Max
+        latest_ids = qs.order_by().values('profile_id').annotate(latest_id=Max('id')).values('latest_id')
+        qs = qs.filter(id__in=latest_ids)
         # Pagination
         try:
             page      = max(int(request.query_params.get('page', 1)), 1)
@@ -19131,7 +19443,7 @@ class PrintEnvelopeView(APIView):
 
         if owner:
             owner_name    = owner.Profile_name or ''
-            mobile_no     = owner.Profile_mobile_no or owner.Mobile_no or ''
+            mobile_no     = owner.Mobile_no or ''
             address_line1 = owner.Profile_address or ''
             pincode       = owner.Profile_pincode or ''
 
@@ -19393,7 +19705,7 @@ class PrintEnvelopeWordView(APIView):
         owner = LoginDetails.objects.filter(ProfileId=record.profile_id).first()
         if owner:
             owner_name    = owner.Profile_name or ''
-            mobile_no     = owner.Profile_mobile_no or owner.Mobile_no or ''
+            mobile_no     = owner.Mobile_no or ''
             address_line1 = owner.Profile_address or ''
             pincode       = owner.Profile_pincode or ''
 
@@ -20793,7 +21105,7 @@ class PrintEnvelopeJsonView(APIView):
             owner = LoginDetails.objects.filter(ProfileId=record.profile_id).first()
             if owner:
                 owner_name    = owner.Profile_name or owner_name
-                mobile_no     = owner.Profile_mobile_no or owner.Mobile_no or ''
+                mobile_no     = owner.Mobile_no or ''
                 address_line1 = owner.Profile_address or ''
                 pincode       = owner.Profile_pincode or ''
 
@@ -22155,7 +22467,7 @@ class ProfileEnvelopePrintView(APIView):
                 )
 
             owner_name    = owner.Profile_name or ''
-            mobile_no     = owner.Profile_mobile_no or owner.Mobile_no or ''
+            mobile_no     = owner.Mobile_no or ''
             address_line1 = owner.Profile_address or ''
             pincode       = owner.Profile_pincode or ''
 

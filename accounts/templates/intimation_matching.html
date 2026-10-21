@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vysyamala Matching Profiles</title>
+<style>
+  /* A4 landscape; header/footer are repeated on every page through margin boxes */
+  @page {
+    size: A4 landscape;
+    margin: 26mm 15mm 18mm 15mm;
+    @top-left {
+      content: "\2665  Vysyamala";
+      width: 50%;
+      background: #FFF7F4;
+      border-top: 3mm solid #A90E43;
+      color: #A90E43;
+      font: italic bold 20px Georgia, serif;
+      padding: 4mm 0 0 15mm;
+      margin-left: -15mm;
+      height: 16mm;
+    }
+    @top-right {
+      content: "TRADITION \00B7  TRUST \00B7  TOGETHERNESS";
+      width: 50%;
+      background: #FFF7F4;
+      border-top: 3mm solid #A90E43;
+      color: #75636B;
+      font: 9px Arial, sans-serif;
+      letter-spacing: 1px;
+      text-align: right;
+      padding: 7mm 15mm 0 0;
+      margin-right: -15mm;
+      height: 13mm;
+    }
+    @bottom-left {
+      content: "www.vysyamala.com \00B7  info@vysyamala.com";
+      border-top: 1px solid #E9B8C7;
+      font: 9px Arial, sans-serif;
+      color: #75636B;
+      padding-top: 3mm;
+    }
+    @bottom-right {
+      content: counter(page);
+      border-top: 1px solid #E9B8C7;
+      font: 9px Arial, sans-serif;
+      color: #75636B;
+      padding-top: 3mm;
+      text-align: right;
+    }
+  }
+
+  /* First page uses the red banner image (same as withoutaddress format) */
+  @page :first {
+    margin-top: 10mm;
+    @top-left  { content: none; background: none; border: 0; padding: 0; margin: 0; height: 0; }
+    @top-right { content: none; background: none; border: 0; padding: 0; margin: 0; height: 0; }
+  }
+
+  .banner-profile-id { text-align: right; font-size: 11px; font-weight: 700; color: #8B0000; margin: 0 0 3px 0; }
+  .banner img { width: 100%; height: auto; display: block; margin-bottom: 8px; }
+
+  * { box-sizing: border-box; }
+  body { margin: 0; color: #30232A; font: 14px/1.45 Arial, sans-serif; }
+  h2 { color: #A90E43; font-size: 18px; margin: 0 0 12px; }
+
+  .section-break { page-break-before: always; }
+
+  .card { border: 1px solid #E9B8C7; border-radius: 10px; overflow: hidden; margin: 12px 0 18px; }
+  .member-grid { width: 100%; border-collapse: collapse; }
+  .member-grid td { width: 50%; padding: 12px 15px; border: 0; border-bottom: 1px solid #f2d9e1; }
+  .member-grid tr:nth-child(odd) td { background: #FCE8EF; }
+  .label { display: block; text-transform: uppercase; font-size: 9px; letter-spacing: 1px; color: #75636B; margin-bottom: 3px; }
+  .value { font-weight: 700; }
+
+  /* Each matching star is its own card */
+  .stars { width: 100%; font-size: 0; }
+  .star {
+    display: inline-block; vertical-align: top;
+    width: 24%; margin: 0 0.5% 8px 0.5%;
+    padding: 12px 8px; text-align: center;
+    background: #FCE8EF; border: 1px solid #f5d6e1; border-radius: 7px;
+    page-break-inside: avoid; break-inside: avoid;
+  }
+  .star strong { display: block; color: #A90E43; font-size: 12px; }
+  .star span { color: #75636B; font-size: 11px; }
+  .no-data { font-size: 12px; color: #75636B; }
+
+  table.profiles { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 10px; }
+  table.profiles thead { display: table-header-group; }
+  table.profiles tr { page-break-inside: avoid; break-inside: avoid; }
+  table.profiles th { background: #A90E43; color: #fff; font-size: 10px; padding: 8px 5px; text-align: left; }
+  table.profiles td { border: 1px solid #E9B8C7; padding: 7px 5px; vertical-align: top; word-wrap: break-word; overflow-wrap: anywhere; }
+  table.profiles tbody tr:nth-child(even) { background: #FFF7F4; }
+
+  .disclaimer { margin-top: 18mm; padding: 20px; border: 1px solid #D9A441; border-radius: 10px; background: #FFF7F4; font-size: 13px; line-height: 1.8; }
+  .contact { margin-top: 18px; text-align: center; color: #A90E43; line-height: 2; }
+</style>
+</head>
+<body>
+
+<!-- PAGE 1: Banner + Member details + Matching stars -->
+<section>
+  <p class="banner-profile-id"></p>
+  <div class="banner"><img src="https://vysyamat.blob.core.windows.net/vysyamala/pdfimages/horoHeader.png" alt="Vysyamala"></div>
+  <h2>Member Details</h2>
+  <table class="card member-grid">
+    <tr>
+      <td><span class="label">Name</span><span class="value">{{ member.name|default:"N/A" }}</span></td>
+      <td><span class="label">User ID</span><span class="value">{{ member.profile_id|default:"N/A" }}</span></td>
+    </tr>
+    <tr>
+      <td><span class="label">Birth star</span><span class="value">{{ member.birth_star|default:"N/A" }}</span></td>
+      <td><span class="label">Total matching profiles</span><span class="value">{{ total_matching }}</span></td>
+    </tr>
+    <tr>
+      <td><span class="label">Report generated on</span><span class="value">{{ generated_on }}</span></td>
+      <td></td>
+    </tr>
+  </table>
+
+  <h2>Matching Stars (Porutham)</h2>
+  {% if star_cards %}
+  <div class="stars">
+    {% for s in star_cards %}
+    <div class="star"><strong>{{ s.star }}{% if s.rasi %} &ndash; {{ s.rasi }}{% endif %}</strong><span>{{ s.count }} matches</span></div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="no-data">No matching stars available.</p>
+  {% endif %}
+</section>
+
+<!-- PAGE 2+: Selected matching profiles only -->
+<section class="section-break">
+  <h2>Matching Profiles</h2>
+  <table class="profiles">
+    <colgroup>
+      <col style="width:5%"><col style="width:11%"><col style="width:15%"><col style="width:11%">
+      <col style="width:5%"><col style="width:17%"><col style="width:15%"><col style="width:21%">
+    </colgroup>
+    <thead>
+      <tr>
+        <th>S.No.</th><th>User ID</th><th>Name</th><th>Star</th>
+        <th>Age</th><th>Education</th><th>Annual Income</th><th>Father's Occupation</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for p in profiles %}
+      <tr>
+        <td>{{ forloop.counter }}</td>
+        <td>{{ p.user_id }}</td>
+        <td>{{ p.name }}</td>
+        <td>{{ p.star }}</td>
+        <td>{{ p.age }}</td>
+        <td>{{ p.education }}</td>
+        <td>{{ p.income }}</td>
+        <td>{{ p.father_occupation }}</td>
+      </tr>
+      {% empty %}
+      <tr><td colspan="8" style="text-align:center;">No profiles selected</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<!-- LAST PAGE: Disclaimer -->
+<section class="section-break">
+  <h2 style="text-align:center;margin-top:10mm">Disclaimer</h2>
+  <div class="disclaimer">The information provided in this report is based on the details furnished by the respective members. Vysyamala does not independently verify the authenticity of the information and is not responsible for any discrepancies. This report is intended only to assist you in finding a suitable life partner within the Arya Vysya community. Please independently verify all details and use your discretion.</div>
+  <div class="contact">
+    <div style="font-family:Georgia,serif;font-size:22px;font-style:italic">Wishing you a happy and successful journey</div>
+    <div>towards a blessed life together</div>
+    <p>&#9742; +91 70102 57678<br>&#9993; info@vysyamala.com<br>&#8962; www.vysyamala.com</p>
+    <p style="font-size:11px;color:#75636B">No commissions or charges are collected if a marriage is settled through Vysyamala.</p>
+  </div>
+</section>
+
+</body>
+</html>
