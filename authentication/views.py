@@ -5767,7 +5767,11 @@ def check_visibility(from_profile, to_profile):
         return True
 
 class Get_profile_det_match(APIView):
-    return JsonResponse("Please install the latest version of the app from the Play Store to continue viewing the profile details page.", status=status.HTTP_400_BAD_REQUEST)
+    
+        return JsonResponse(
+                {'status': 'failure', 'message': 'Please install the latest version of the app from the Play Store to continue viewing the profile details page.'},
+                status= status.HTTP_403_FORBIDDEN
+            )
 
 
 class Get_profile_det_matchv2(APIView):
