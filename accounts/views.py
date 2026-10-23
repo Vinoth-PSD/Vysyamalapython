@@ -12232,17 +12232,17 @@ class AdminMatchProfilePDFView(APIView):
                 except Exception as e:
                     print(f"Email Error :{str(e)}")
                     pass
-            elif len(individual_pdfs) > 1:
-                # Multiple profiles selected -> one separate PDF per profile inside one ZIP
-                import zipfile
-                zip_buffer = io.BytesIO()
-                with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
-                    for pid, pdf_bytes in individual_pdfs:
-                        zf.writestr(f"Profile_{pid}.pdf", pdf_bytes)
-                zip_buffer.seek(0)
-                response = HttpResponse(zip_buffer.read(), content_type='application/zip')
-                response['Content-Disposition'] = 'attachment; filename="MatchedProfiles.zip"'
-                return response
+            # elif len(individual_pdfs) > 1:
+            #     # Multiple profiles selected -> one separate PDF per profile inside one ZIP
+            #     import zipfile
+            #     zip_buffer = io.BytesIO()
+            #     with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+            #         for pid, pdf_bytes in individual_pdfs:
+            #             zf.writestr(f"Profile_{pid}.pdf", pdf_bytes)
+            #     zip_buffer.seek(0)
+            #     response = HttpResponse(zip_buffer.read(), content_type='application/zip')
+            #     response['Content-Disposition'] = 'attachment; filename="MatchedProfiles.zip"'
+            #     return response
             else:
                 response = HttpResponse(merged_pdf.read(), content_type='application/pdf')
                 response['Content-Disposition'] = 'inline; filename="MatchedProfiles.pdf"'
