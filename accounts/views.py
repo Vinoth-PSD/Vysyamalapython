@@ -14768,6 +14768,29 @@ class GetDropdownMasters(APIView):
 
 
 
+def normalize_call_datetime(value):
+    """
+    The frontend may send call_date as a UTC timestamp
+    (e.g. 2026-10-29T18:30:00.000Z for 30 Oct IST). Stored as is, the
+    date part shows one day earlier. Convert such values to IST wall time.
+    Plain dates / naive datetimes are returned unchanged.
+    """
+    if not value or not isinstance(value, str):
+        return value
+    import datetime as _dt
+    from django.utils.dateparse import parse_datetime
+    try:
+        parsed = parse_datetime(value)
+    except ValueError:
+        return value
+    if parsed is None or parsed.tzinfo is None:
+        return value
+    ist = _dt.timezone(_dt.timedelta(hours=5, minutes=30))
+    ist_wall = parsed.astimezone(ist).replace(tzinfo=None)
+    # keep the IST wall time as the stored value
+    return ist_wall.replace(tzinfo=_dt.timezone.utc)
+
+
 @api_view(['POST'])
 def save_call_management(request):
 
@@ -14811,7 +14834,7 @@ def save_call_management(request):
         else:
             log = CallLog(call_management=cm)
 
-        log.call_date = item["call_date"]
+        log.call_date = normalize_call_datetime(item["call_date"])
         log.call_owner = item.get("call_owner")
         log.next_call_date= item.get("next_call_date")
         log.call_type_id = item.get("call_type_id")
@@ -15350,7 +15373,7 @@ def new_save_call_management(request):
         else:
             log = CallLog_New(call_management=cm)
 
-        log.call_date = item["call_date"]
+        log.call_date = normalize_call_datetime(item["call_date"])
         log.call_owner = item.get("call_owner")
         log.next_call_date= item.get("next_call_date")
         log.call_type_id = item.get("call_type_id")
@@ -15815,6 +15838,105 @@ EXPORT_COLUMNS = [
 ]
 
 
+def fix_call_datetime(val):
+    """
+    Return last-call datetime in IST wall time.
+    - aware value        -> convert to local (IST)
+    - naive value that is exactly 18:30:00 -> old record saved as UTC
+      (IST midnight stored as previous day 18:30 UTC) -> add 5h30m
+    - any other naive value (new records saved as IST) -> unchanged
+    """
+    if not isinstance(val, datetime):
+        return val
+    if timezone.is_aware(val):
+        return timezone.localtime(val).replace(tzinfo=None)
+    if val.hour == 18 and val.minute == 30 and val.second == 0:
+        return val + timedelta(hours=5, minutes=30)
+    return val
+
+
+def _export_date(val):
+    """datetime -> date (for Excel/CSV); anything else unchanged."""
+    return val.date() if isinstance(val, datetime) else val
+
+
+def enrich_dashboard_rows(rows):
+    """
+    Make sure every dashboard row has these 5 fields:
+      last_call_date, last_call_comments, next_call_date, profile_status,
+      call_status (Hot / Warm / Cold ... from the latest call log)
+    - values returned by the stored procedure are kept
+    - missing keys are filled from the latest (non-deleted) call log
+    - last_call_date is corrected to IST (see fix_call_datetime)
+    """
+    if not rows:
+        return rows
+
+    pids = list({r.get("ProfileId") for r in rows if r.get("ProfileId")})
+
+    # ---- profile status (Approved / Expired / ...) ----
+    status_by_pid = {}
+    for i in range(0, len(pids), 1000):
+        status_by_pid.update(
+            LoginDetails.objects.filter(ProfileId__in=pids[i:i + 1000])
+            .values_list("ProfileId", "status")
+        )
+    status_names = dict(ProfileStatus.objects.values_list("status_code", "status_name"))
+
+    # ---- latest call log, only if the procedure did not return it ----
+    call_keys = ("last_call_date", "last_call_comments", "next_call_date", "call_status")
+    need = list({
+        r.get("ProfileId") for r in rows
+        if r.get("ProfileId") and any(k not in r for k in call_keys)
+    })
+    latest = {}
+    for i in range(0, len(need), 1000):
+        chunk = need[i:i + 1000]
+        ph = ",".join(["%s"] * len(chunk))
+        sql = f"""
+            SELECT cm.profile_id, cl.call_date, cl.next_call_date, cl.comments, mcs.status
+            FROM call_logs cl
+            JOIN call_management cm ON cm.id = cl.call_management_id
+            LEFT JOIN master_call_status mcs ON mcs.id = cl.call_status_id
+            JOIN (
+                SELECT cm2.profile_id AS pid, MAX(cl2.id) AS max_id
+                FROM call_logs cl2
+                JOIN call_management cm2 ON cl2.call_management_id = cm2.id
+                WHERE cl2.is_deleted = 0 AND cm2.profile_id IN ({ph})
+                GROUP BY cm2.profile_id
+            ) l ON l.max_id = cl.id
+            WHERE cl.is_deleted = 0
+        """
+        with connection.cursor() as cur:
+            cur.execute(sql, chunk)
+            for pid, cdate, ndate, comments, cstatus in cur.fetchall():
+                latest[pid] = (cdate, ndate, comments, cstatus)
+
+    for r in rows:
+        found = latest.get(r.get("ProfileId"))
+        if "last_call_date" not in r:
+            r["last_call_date"] = found[0] if found else None
+        if "next_call_date" not in r:
+            r["next_call_date"] = found[1] if found else None
+        if "last_call_comments" not in r:
+            r["last_call_comments"] = found[2] if found else None
+        if "call_status" not in r:
+            r["call_status"] = found[3] if found else None
+        r["last_call_date"] = fix_call_datetime(r.get("last_call_date"))
+        r["profile_status"] = status_names.get(status_by_pid.get(r.get("ProfileId")))
+    return rows
+
+
+def _four_fields(row):
+    """The 4 export columns, same names in every dashboard."""
+    return {
+        "Profile Status": row.get("profile_status"),
+        "Last Call Date": _export_date(row.get("last_call_date")),
+        "Last Call Comments": row.get("last_call_comments"),
+        "Next Call Date": _export_date(row.get("next_call_date")),
+    }
+
+
 class ExpiredMembersReport(APIView):
 
     def get(self, request, *args, **kwargs):
@@ -15910,10 +16032,20 @@ class ExpiredMembersReport(APIView):
             filtered_columns = [col[0] for col in cursor.description] if cursor.description else []
             filtered_data = [dict(zip(filtered_columns, row)) for row in filtered_rows]
 
+        # Profile status (Approved / Expired / ...) for every row
+        _pids = [r.get("ProfileId") for r in filtered_data if r.get("ProfileId")]
+        _status_by_pid = dict(
+            LoginDetails.objects.filter(ProfileId__in=_pids).values_list("ProfileId", "status")
+        )
+        _status_names = dict(ProfileStatus.objects.values_list("status_code", "status_name"))
+
         for row in filtered_data:
 
             row["age"] = calculate_age(row.get("Profile_dob"))
             age = row["age"]
+
+            row["last_call_date"] = fix_call_datetime(row.get("last_call_date"))
+            row["profile_status"] = _status_names.get(_status_by_pid.get(row.get("ProfileId")))
 
             next_action_raw = row.get("next_action_date")
             next_action = next_action_raw.date() if isinstance(next_action_raw, datetime) else next_action_raw
@@ -16048,6 +16180,7 @@ class ExpiredMembersReport(APIView):
                     "Last Login": row.get("Last_login_date"),
                     "Idle Days": row.get("idle_days"),
                     "Status": row.get("call_status"),
+                    "Profile Status": row.get("profile_status"),
                     # ---- Call & Service Logs ----
                     "LCD": _d(row.get("last_call_date")),
                     "LCD Comments": row.get("last_call_comments"),
@@ -16466,6 +16599,7 @@ class NewRegistrationsDashboard(APIView):
         count_filter = safe_str(request.GET.get("countFilter", ""))
         search = safe_str(request.GET.get("search", ""))
         export_type = safe_str(request.GET.get("export", "")).lower()
+        profile_status_filter = safe_str(request.GET.get("profileStatusFilter", "")).lower()
 
 
         today = date.today()
@@ -16503,6 +16637,21 @@ class NewRegistrationsDashboard(APIView):
         # ---------------- BASIC COUNTS ----------------
         total = len(base)
 
+        # Deleted (status=4) / Duplicate (status=4, secondary_status=18)
+        deleted_count = sum(1 for x in base if safe_int(x.get("status")) == 4)
+        deleted_ids = {x.get("ProfileId") for x in base if safe_int(x.get("status")) == 4 and x.get("ProfileId")}
+        duplicate_ids = set(
+            LoginDetails.objects.filter(
+                ProfileId__in=deleted_ids, status=4, secondary_status=18
+            ).values_list("ProfileId", flat=True)
+        )
+        duplicate_count = len(duplicate_ids)
+
+        if profile_status_filter == "deleted":
+            filtered = [r for r in filtered if safe_int(r.get("status")) == 4]
+        elif profile_status_filter == "duplicate":
+            filtered = [r for r in filtered if r.get("ProfileId") in duplicate_ids]
+
         approved = sum(1 for x in base if safe_int(x.get("status")) == 1)
         unapproved = total - approved
 
@@ -16533,6 +16682,8 @@ class NewRegistrationsDashboard(APIView):
         # ---------------- MAIN LOOP ----------------
         
         # ---------------- EXPORT ----------------
+        enrich_dashboard_rows(filtered)
+
         if export_type in ["csv", "excel"]:
 
             export_rows = []
@@ -16560,6 +16711,7 @@ class NewRegistrationsDashboard(APIView):
                     "Registered Date": row.get("DateOfJoin"),
                     "Last Login": row.get("Last_login_date"),
                     "Call Status": row.get("call_status"),
+                    **_four_fields(row),
                 })
 
             df = pd.DataFrame(export_rows)
@@ -16696,6 +16848,8 @@ class NewRegistrationsDashboard(APIView):
             "unapproved": unapproved,
             "non_logged_in": non_login,
             "premium": premium,
+            "deleted": deleted_count,
+            "duplicate": duplicate_count,
 
             "today_login": today_login,
             "today_birthday": today_birthday,
@@ -16785,6 +16939,8 @@ class ProspectDashboard(APIView):
             overall = overall_row[0] if overall_row else 0
             cursor.nextset()
             filtered = dictfetchall(cursor) or []
+
+        enrich_dashboard_rows(filtered)
 
         if export_type in ["csv", "excel"]:
             return self.export_to_file(filtered, export_type)
@@ -17010,6 +17166,7 @@ class ProspectDashboard(APIView):
                 "Registered Date": row.get("DateOfJoin"),
                 "Last Login": row.get("Last_login_date"),
                 "Call Status": row.get("call_status"),
+                **_four_fields(row),
             })
 
         df = pd.DataFrame(data)
@@ -17115,6 +17272,8 @@ class PremiumDashboard(APIView):
 
 
         
+        enrich_dashboard_rows(filtered)
+
         if export_type in ["csv", "excel"]:
 
             export_rows = []
@@ -17141,6 +17300,7 @@ class PremiumDashboard(APIView):
                     "Activation Date": row.get("latest_plan_date"),
                     "Last Login": row.get("Last_login_date"),
                     "Call Status": row.get("call_status"),
+                    **_four_fields(row),
                 })
 
             df = pd.DataFrame(export_rows)
@@ -17154,21 +17314,21 @@ class PremiumDashboard(APIView):
                     content_type="text/csv"
                 )
                 response["Content-Disposition"] = (
-                    'attachment; filename="new_registrations_report.csv"'
+                    f'attachment; filename="Premium_Report_{date.today().isoformat()}.csv"'
                 )
                 return response
 
             elif export_type == "excel":
                 output = BytesIO()
                 with pd.ExcelWriter(output, engine="openpyxl") as writer:
-                    df.to_excel(writer, index=False, sheet_name="New Registrations")
+                    df.to_excel(writer, index=False, sheet_name="Premium Report")
 
                 response = HttpResponse(
                     output.getvalue(),
                     content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                 )
                 response["Content-Disposition"] = (
-                    'attachment; filename="new_registrations_report.xlsx"'
+                    f'attachment; filename="Premium_Report_{date.today().isoformat()}.xlsx"'
                 )
                 return response
 
@@ -17422,6 +17582,8 @@ class DailyWorkDashboard(APIView):
             cursor.nextset()
             global_counts = dictfetchall(cursor) 
 
+        enrich_dashboard_rows(filtered_profiles)
+
         counts_by_type = {row["dashboard_type"]: row for row in counts_by_type_list}
         counts_by_type["all"] = global_counts[0]
         # Export if needed
@@ -17446,6 +17608,8 @@ class DailyWorkDashboard(APIView):
                 "Next Call Date": row.get("next_call_date"),
                 "Next Action Date": row.get("next_action_date"),
                 "Owner": row.get("owner_name"),
+                "Call Status": row.get("call_status"),
+                **_four_fields(row),
             })
 
         df = pd.DataFrame(data)
@@ -17490,6 +17654,8 @@ class MarriageDashboard(APIView):
         search = safe_str(request.GET.get("search", ""))
         export_type = safe_str(request.GET.get("export", "")).lower()
         order_by = safe_str(request.GET.get("order_by", "asc")).lower()
+        state_filter = safe_str(request.GET.get("stateFilter", "")).lower()
+        marriage_status_filter = safe_str(request.GET.get("marriageStatusFilter", "")).lower()
 
         today = date.today()
         yesterday = today - timedelta(days=1)
@@ -17528,6 +17694,47 @@ class MarriageDashboard(APIView):
 
         total = len(base)
 
+        base_ids = {r.get("ProfileId") for r in base if r.get("ProfileId")}
+
+        # Marriage Settled (status=4, secondary_status=20) / Got Married (status=4, secondary_status=21)
+        marriage_status_map = dict(
+            LoginDetails.objects.filter(
+                ProfileId__in=base_ids, status=4, secondary_status__in=[20, 21]
+            ).values_list("ProfileId", "secondary_status")
+        )
+        marriage_settled_count = sum(1 for v in marriage_status_map.values() if v == 20)
+        got_married_count = sum(1 for v in marriage_status_map.values() if v == 21)
+
+        if marriage_status_filter in ("marriage_settled", "got_married"):
+            wanted = 20 if marriage_status_filter == "marriage_settled" else 21
+            filtered = [r for r in filtered if marriage_status_map.get(r.get("ProfileId")) == wanted]
+
+        # State cards (by Profile_state) + Foreign Working
+        STATE_CODES = {
+            "tamil_nadu": "2", "andhra_pradesh": "1", "karnataka": "4",
+            "kerala": "5", "pondicherry": "7", "telangana": "3",
+        }
+        foreign_ids = set(
+            LoginDetails.objects.filter(ProfileId__in=base_ids, Profile_country='1').filter(
+                ProfileId__in=ProfileEduDetails.objects.filter(
+                    ~Q(work_country='1'), ~Q(work_country=''), ~Q(work_country='0'),
+                    work_country__isnull=False
+                ).values('profile_id')
+            ).values_list('ProfileId', flat=True)
+        )
+        state_counts = {
+            name: sum(1 for r in base if str(r.get("Profile_state")) == code)
+            for name, code in STATE_CODES.items()
+        }
+        state_counts["foreign_working"] = len(foreign_ids)
+
+        if state_filter in STATE_CODES:
+            filtered = [r for r in filtered if str(r.get("Profile_state")) == STATE_CODES[state_filter]]
+        elif state_filter == "foreign_working":
+            filtered = [r for r in filtered if r.get("ProfileId") in foreign_ids]
+
+        enrich_dashboard_rows(filtered)
+
         if export_type in ["csv", "excel"]:
 
             export_rows = []
@@ -17552,6 +17759,7 @@ class MarriageDashboard(APIView):
                     "Owner": row.get("owner_name"),
                     "Last Login": row.get("Last_login_date"),
                     "Call Status": row.get("call_status"),
+                    **_four_fields(row),
                 })
 
             df = pd.DataFrame(export_rows)
@@ -17720,6 +17928,11 @@ class MarriageDashboard(APIView):
                 "upcoming_marriage": upcoming_marriage,
                 "current_month_marriage": current_month_marriage
             },
+            "marriage_status_counts": {
+                "marriage_settled": marriage_settled_count,
+                "got_married": got_married_count
+            },
+            "state_counts": state_counts,
             "plan_counts":{
                 "premium":{
                     "total":premium,
@@ -17774,6 +17987,7 @@ class DeleteDashboard(APIView):
         export_type = safe_str(request.GET.get("export", "")).lower()
         pending_param = safe_str(request.GET.get("pending", ""))
         hidden_param = safe_str(request.GET.get("hidden", ""))
+        state_filter = safe_str(request.GET.get("stateFilter", "")).lower()
 
 
         with connection.cursor() as cursor:
@@ -17822,6 +18036,33 @@ class DeleteDashboard(APIView):
 
         total_profiles = len(base)
 
+        # State cards (by Profile_state) + Foreign Working
+        base_ids = {r.get("ProfileId") for r in base if r.get("ProfileId")}
+        STATE_CODES = {
+            "tamil_nadu": "2", "andhra_pradesh": "1", "karnataka": "4",
+            "kerala": "5", "pondicherry": "7", "telangana": "3",
+        }
+        foreign_ids = set(
+            LoginDetails.objects.filter(ProfileId__in=base_ids, Profile_country='1').filter(
+                ProfileId__in=ProfileEduDetails.objects.filter(
+                    ~Q(work_country='1'), ~Q(work_country=''), ~Q(work_country='0'),
+                    work_country__isnull=False
+                ).values('profile_id')
+            ).values_list('ProfileId', flat=True)
+        )
+        state_wise_counts = {
+            name: sum(1 for r in base if str(r.get("Profile_state")) == code)
+            for name, code in STATE_CODES.items()
+        }
+        state_wise_counts["foreign_working"] = len(foreign_ids)
+
+        if state_filter in STATE_CODES:
+            filtered = [r for r in filtered if str(r.get("Profile_state")) == STATE_CODES[state_filter]]
+        elif state_filter == "foreign_working":
+            filtered = [r for r in filtered if r.get("ProfileId") in foreign_ids]
+
+        enrich_dashboard_rows(filtered)
+
         if export_type in ["csv", "excel"]:
 
             export_rows = []
@@ -17846,6 +18087,8 @@ class DeleteDashboard(APIView):
                     "Owner": row.get("owner_name"),
                     "Last Login": row.get("Last_login_date"),
                     "Deleted On": row.get("dh_date_time"),
+                    "Call Status": row.get("call_status"),
+                    **_four_fields(row),
                 })
 
             df = pd.DataFrame(export_rows)
@@ -17974,6 +18217,7 @@ class DeleteDashboard(APIView):
                 "others":others
                 },
             "total_profiles": total_profiles,
+            "state_wise_counts": state_wise_counts,
             "data": filtered
         })
         
