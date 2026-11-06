@@ -182,7 +182,8 @@ DATABASES = {
         'PASSWORD': 'DevVy@2025',
         'HOST': 'vysyamat.mysql.database.azure.com',  # e.g., 'localhost' or an IP address
         'PORT': '3306',  # default MySQL port
-        'CONN_MAX_AGE': 60, 
+        'CONN_MAX_AGE': 0, 
+        'CONN_HEALTH_CHECKS': True,
         # 'OPTIONS': {
         #     'init_command': 'SET SESSION wait_timeout=28800',
         #     'connect_timeout': 10
