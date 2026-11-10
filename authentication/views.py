@@ -103,8 +103,8 @@ from django.utils.html import strip_tags
 from django.conf import settings
 from accounts.models import AdminNotification
 
-# WKIMG = "/home/site/wwwroot/bin/wkhtmltoimage"
-WKIMG = "/app/bin/wkhtmltoimage"
+WKIMG = "/home/site/wwwroot/bin/wkhtmltoimage"
+# WKIMG = "/app/bin/wkhtmltoimage"
 imgconfig = imgkit.config(wkhtmltoimage=WKIMG)
 
 
