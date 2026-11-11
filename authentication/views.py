@@ -5810,7 +5810,8 @@ class Get_profile_det_matchv2(APIView):
     def post(self, request):
         
         from_profile = get_object_or_404(models.Registration1, ProfileId=request.data['profile_id'])
-        to_profile = get_object_or_404(models.Registration1, ProfileId=request.data['user_profile_id'])
+        # to_profile = get_object_or_404(models.Registration1, ProfileId=request.data['user_profile_id'], Plan_id !='16')
+        to_profile = get_object_or_404(models.Registration1.objects.exclude(Plan_id='16'),ProfileId=request.data['user_profile_id'])
  
         # if from_profile.Gender == to_profile.Gender:
         if from_profile.Gender.lower() == to_profile.Gender.lower():
