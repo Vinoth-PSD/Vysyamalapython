@@ -72,6 +72,7 @@ urlpatterns = [
     path('Login_with_mobileno/', views.Login_with_mobileno.as_view(), name='Login_with_mobileno'),
     path('Login_verifyotp/', views.Login_verifyotp.as_view(), name='Login_verifyotp'),
     path('Get_prof_list_match/', views.Get_prof_list_match.as_view(), name='Get_prof_list_match'),
+    path('update-last-seen/', views.UpdateLastSeenView.as_view(), name='update-last-seen'),
     # path('Get_profile_det_match_1/', views.Get_profile_det_match_1.as_view(), name='Get_profile_det_match_1'),
     path('Get_profile_det_match_old/', views.Get_profile_det_match_old.as_view(), name='Get_profile_det_match_old'),
     path('Get_profile_det_match/', views.Get_profile_det_match.as_view(), name='Get_profile_det_match'),
@@ -227,6 +228,8 @@ urlpatterns = [
      path("create-orderid/", views.CreateOrderView.as_view(), name="create_orderid"),
      path("razorpay-webhook/", views.RazorpayWebhookView.as_view(), name="razorpay_webhook"),
      path("update-payment-status/", views.UpdatePaymentStatusView.as_view(), name="update-payment-status"),
+     path("user-payment-history/", views.UserPaymentHistoryView.as_view(), name="user-payment-history"),
+     path("user-invoice-download/", views.UserInvoiceDownloadView.as_view(), name="user-invoice-download"),
      path("profile/<str:profile_token>/", views.profile_preview, name="profile_preview"),
      path("profile_view/<str:profile_token>/", views.profile_preview_withouphoto, name="profile_preview"),
 
@@ -267,7 +270,8 @@ urlpatterns = [
     path('random-grooms/',views.RandomGroomProfiles.as_view(),      name='random-grooms'),
     path('random-brides/',views.RandomBrideProfiles.as_view(),      name='random-brides'),
     path('marriages-celebrated-count/', views.MarriagesCelebratedCount.as_view(), name='marriages-celebrated-count'),
-
+    path('Google_login/', views.Google_login.as_view(), name='Google_login'),
+    path('Google_signup/', views.Google_signup.as_view(), name='Google_signup'),
 
 
     

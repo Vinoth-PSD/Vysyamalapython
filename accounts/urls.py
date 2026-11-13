@@ -376,6 +376,15 @@ path(
     path('gothras/', gothras, name='gothras'),
     path('envelope-by-profile/', views.ProfileEnvelopePrintView.as_view(), name='envelope-by-profile'),
     path("notification_action/", views.NotificationAction.as_view(), name="notification_action"),
-
+    path('subscription-expiry-alerts/', views.SubscriptionExpiryAlerts.as_view(), name='subscription-expiry-alerts'),
+    path('third-party-subscriptions/', views.ThirdPartySubscriptionList.as_view(), name='third-party-subscriptions'),
+    path('third-party-subscriptions/create/', views.ThirdPartySubscriptionCreate.as_view(), name='third-party-subscription-create'),
+    path('third-party-subscriptions/<int:pk>/', views.ThirdPartySubscriptionUpdate.as_view(), name='third-party-subscription-update'),
+    path('campaigns/audience-count/', views.CampaignAudienceCount.as_view(), name='campaign-audience-count'),
+    path('campaigns/create/', views.CampaignCreate.as_view(), name='campaign-create'),
+    path('campaigns/', views.CampaignList.as_view(), name='campaign-list'),
+    path('campaigns/<int:pk>/', views.CampaignDetail.as_view(), name='campaign-detail'),
+    path('campaigns/<int:pk>/send/', views.CampaignSendNow.as_view(), name='campaign-send-now'),
+    path('campaigns/<int:pk>/cancel/', views.CampaignCancel.as_view(), name='campaign-cancel'),
 
 ]

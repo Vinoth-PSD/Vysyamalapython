@@ -14791,6 +14791,13 @@ def normalize_call_datetime(value):
     return ist_wall.replace(tzinfo=_dt.timezone.utc)
 
 
+def sync_profile_owner_from_assign(profile_id, assign_logs_qs):
+    """Latest assign log -> LoginDetails.Owner_id, so the assignee's Daily Work Dashboard shows the profile."""
+    latest = assign_logs_qs.filter(is_deleted=0, assigned_to__isnull=False).order_by('-assigned_date', '-id').first()
+    if latest and profile_id:
+        LoginDetails.objects.filter(ProfileId=profile_id).update(Owner_id=str(latest.assigned_to))
+
+
 @api_view(['POST'])
 def save_call_management(request):
 
@@ -14887,6 +14894,8 @@ def save_call_management(request):
             log = AssignLog(call_management=cm)
 
         log.assigned_date = item["assigned_date"]
+        log.assigning_date = item.get("assigning_date") or None
+        log.next_call_date = item.get("next_call_date") or None
         log.assigned_to = item.get("assigned_to")
         log.assigned_by = item.get("assigned_by")
         log.notes = item.get("notes")
@@ -14895,6 +14904,7 @@ def save_call_management(request):
         submitted_assign_ids.append(log.id)
 
     AssignLog.objects.filter(call_management=cm).exclude(id__in=submitted_assign_ids).delete()
+    sync_profile_owner_from_assign(cm.profile_id, AssignLog.objects.filter(call_management=cm))
 
     return Response({
         "status": "success",
@@ -15165,7 +15175,7 @@ def get_logs_by_profile(request, profile_id):
     # -----------------------
     assign_logs = list(
         AssignLog.objects.filter(call_management_id__in=call_ids).values(
-            "id", "assigned_date", "assigned_to", "assigned_by",
+            "id", "assigned_date", "assigning_date", "next_call_date", "assigned_to", "assigned_by",
             "notes", "call_management_id", "created_at"
         ).order_by('-assigned_date')
     )
@@ -15426,6 +15436,8 @@ def new_save_call_management(request):
             log = AssignLog_New(call_management=cm)
 
         log.assigned_date = item["assigned_date"]
+        log.assigning_date = item.get("assigning_date") or None
+        log.next_call_date = item.get("next_call_date") or None
         log.assigned_to = item.get("assigned_to")
         log.assigned_by = item.get("assigned_by")
         log.notes = item.get("notes")
@@ -15434,6 +15446,7 @@ def new_save_call_management(request):
         submitted_assign_ids.append(log.id)
 
     AssignLog_New.objects.filter(call_management=cm).exclude(id__in=submitted_assign_ids).delete()
+    sync_profile_owner_from_assign(cm.profile_id, AssignLog_New.objects.filter(call_management=cm))
 
     return Response({
         "status": "success",
@@ -15585,6 +15598,8 @@ def new_get_all_assign_logs(request):
             'id',
             'call_management_id',
             'assigned_date',
+            'assigning_date',
+            'next_call_date',
             'assigned_to',
             'assigned_by',
             'notes',
@@ -17566,6 +17581,38 @@ def dictfetchall(cursor):
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
+def get_call_management_assigned(owner_id):
+    """Profiles whose latest (non-deleted) assign log is assigned to this owner."""
+    sql = """
+        SELECT al.id AS assign_log_id, cm.id AS call_management_id, cm.profile_id AS ProfileId,
+               ld.Profile_name, ld.Gender, ld.Plan_id, pl.plan_name, ld.status,
+               ld.Owner_id, mo.username AS owner_name,
+               al.assigned_date, al.assigning_date, al.next_call_date,
+               al.assigned_to, al.assigned_by, ub.username AS assigned_by_name,
+               al.notes AS assign_notes
+        FROM assign_logs al
+        JOIN call_management cm ON cm.id = al.call_management_id
+        JOIN logindetails ld ON ld.ProfileId = cm.profile_id
+        LEFT JOIN users mo ON mo.id = ld.Owner_id
+        LEFT JOIN users ub ON ub.id = al.assigned_by
+        LEFT JOIN plan_master pl ON pl.id = ld.Plan_id
+        WHERE al.is_deleted = 0
+          AND al.assigned_to = %s
+          AND ld.status != 4
+          AND al.id IN (
+              SELECT MAX(al2.id)
+              FROM assign_logs al2
+              JOIN call_management cm2 ON cm2.id = al2.call_management_id
+              WHERE al2.is_deleted = 0
+              GROUP BY cm2.profile_id
+          )
+        ORDER BY al.assigned_date DESC, al.id DESC
+    """
+    with connection.cursor() as cur:
+        cur.execute(sql, [owner_id])
+        return dictfetchall(cur)
+
+
 class DailyWorkDashboard(APIView):
 
     def get(self, request):
@@ -17573,8 +17620,10 @@ class DailyWorkDashboard(APIView):
         count_filter = safe_str(request.GET.get("countFilter", ""))
         export_type = safe_str(request.GET.get("export", "")).lower()
 
+        is_cm = count_filter == "call_management"
+
         with connection.cursor() as cursor:
-            cursor.callproc("GetDailyWorkDashboard", [owner_id, count_filter])
+            cursor.callproc("GetDailyWorkDashboard", [owner_id, "" if is_cm else count_filter])
 
             filtered_profiles = dictfetchall(cursor)  # resultset 1: filtered profiles
             cursor.nextset()
@@ -17582,10 +17631,23 @@ class DailyWorkDashboard(APIView):
             cursor.nextset()
             global_counts = dictfetchall(cursor) 
 
+        # Call Management card: tasks assigned to this owner (from assign_logs)
+        cm_rows = get_call_management_assigned(owner_id)
+        today = date.today()
+        cm_counts = {
+            "dashboard_type": "call_management",
+            "total_assigned": len(cm_rows),
+            "todays_work": sum(1 for r in cm_rows if r["next_call_date"] == today),
+            "pending_work": sum(1 for r in cm_rows if r["next_call_date"] and r["next_call_date"] < today),
+        }
+        if is_cm:
+            filtered_profiles = cm_rows
+
         enrich_dashboard_rows(filtered_profiles)
 
         counts_by_type = {row["dashboard_type"]: row for row in counts_by_type_list}
         counts_by_type["all"] = global_counts[0]
+        counts_by_type["call_management"] = cm_counts
         # Export if needed
         if export_type in ["csv", "excel"]:
             return self.export_to_file(filtered_profiles, export_type)
@@ -19473,51 +19535,59 @@ from .serializers import PrintDashboardSerializer
 # ------------------------------------------------------------------
 def save_print_job_unique(profile_to, ids_list, pdf_format, mode, owner_name, created_by=None):
     """
-    Create a PrintDashboard job with unique profile ids.
-    If a pending job already exists today for the same owner + format,
-    the new ids are merged into it (no duplicate row / duplicate profiles).
+    Create/extend a PrintDashboard job with unique profile ids.
+    All pending (not yet printed) rows of the same owner are merged into ONE row:
+    old ids stay, new ids are appended (no duplicates), extra pending rows are soft-deleted.
     """
-    import datetime
-    existing = PrintDashboard.objects.filter(
-        profile_id=profile_to,
-        date=datetime.date.today(),
-        pdf_format=pdf_format,
-        status=PrintDashboard.STATUS_PENDING,
-        is_deleted=False,
-    ).order_by('-created_at').first()
+    from django.db import transaction
 
-    merged = list(ids_list)
-    if existing:
-        old_ids = [p.strip() for p in (existing.profile_ids or '').split(',') if p.strip()]
-        merged = list(dict.fromkeys(old_ids + merged))
+    with transaction.atomic():
+        pending = list(
+            PrintDashboard.objects.select_for_update().filter(
+                profile_id=profile_to,
+                status=PrintDashboard.STATUS_PENDING,
+                is_deleted=False,
+            ).order_by('-created_at', '-id')
+        )
+        existing = pending[0] if pending else None
 
-    ids_str = ','.join(merged)
-    print_url = (
-        f"https://app.vysyamala.com/api/admin-match-pdf-with-format/"
-        f"?action_type=print"
-        f"&pdf_format={urllib.parse.quote(pdf_format)}"
-        f"&profile_ids={urllib.parse.quote(ids_str, safe='')}"
-        f"&profile_to={urllib.parse.quote(profile_to)}"
-    )
+        # old ids first (oldest row first), then the newly selected ones
+        old_ids = []
+        for row in reversed(pending):
+            old_ids += [p.strip() for p in (row.profile_ids or '').split(',') if p.strip()]
+        merged = list(dict.fromkeys(old_ids + list(ids_list)))
 
-    if existing:
-        existing.profile_ids = ids_str
-        existing.match_count = len(merged)
-        existing.print_url = print_url
-        existing.save()
-        return existing
+        ids_str = ','.join(merged)
+        print_url = (
+            f"https://app.vysyamala.com/api/admin-match-pdf-with-format/"
+            f"?action_type=print"
+            f"&pdf_format={urllib.parse.quote(pdf_format)}"
+            f"&profile_ids={urllib.parse.quote(ids_str, safe='')}"
+            f"&profile_to={urllib.parse.quote(profile_to)}"
+        )
 
-    return PrintDashboard.objects.create(
-        profile_id=profile_to,
-        owner_name=owner_name,
-        mode=mode,
-        match_count=len(merged),
-        print_url=print_url,
-        pdf_format=pdf_format,
-        profile_ids=ids_str,
-        status=PrintDashboard.STATUS_PENDING,
-        created_by=created_by,
-    )
+        if existing:
+            existing.profile_ids = ids_str
+            existing.match_count = len(merged)
+            existing.print_url = print_url
+            existing.pdf_format = pdf_format
+            existing.save()
+            for extra in pending[1:]:
+                extra.is_deleted = True
+                extra.save(update_fields=['is_deleted', 'updated_at'])
+            return existing
+
+        return PrintDashboard.objects.create(
+            profile_id=profile_to,
+            owner_name=owner_name,
+            mode=mode,
+            match_count=len(merged),
+            print_url=print_url,
+            pdf_format=pdf_format,
+            profile_ids=ids_str,
+            status=PrintDashboard.STATUS_PENDING,
+            created_by=created_by,
+        )
 
 
 class PrintDashboardCreateView(APIView):
@@ -19630,10 +19700,17 @@ class PrintDashboardListView(APIView):
                 pass
         if status_f in (PrintDashboard.STATUS_PENDING, PrintDashboard.STATUS_COMPLETED):
             qs = qs.filter(status=status_f)
-        # Show each profile only once (latest record per profile_id)
-        from django.db.models import Max
-        latest_ids = qs.order_by().values('profile_id').annotate(latest_id=Max('id')).values('latest_id')
-        qs = qs.filter(id__in=latest_ids)
+        # Show each profile only once: the latest PENDING row if there is one
+        # (so waiting profiles are never hidden), else the latest completed row
+        from django.db.models import Max, Q
+        pending_qs = qs.filter(status=PrintDashboard.STATUS_PENDING).order_by()
+        pending_ids = pending_qs.values('profile_id').annotate(latest_id=Max('id')).values('latest_id')
+        done_ids = (
+            qs.filter(status=PrintDashboard.STATUS_COMPLETED)
+              .exclude(profile_id__in=pending_qs.values('profile_id'))
+              .order_by().values('profile_id').annotate(latest_id=Max('id')).values('latest_id')
+        )
+        qs = qs.filter(Q(id__in=pending_ids) | Q(id__in=done_ids))
         # Pagination
         try:
             page      = max(int(request.query_params.get('page', 1)), 1)
@@ -23717,3 +23794,280 @@ class ExpiredMembersReportV2(APIView):
             "data": result
             
         })
+
+# =================== THIRD-PARTY SUBSCRIPTION EXPIRY REMINDERS ===================
+def _subscription_info(sub, today):
+    """Days left + popup message for one subscription."""
+    days_left = (sub.expiry_date - today).days
+    name = sub.api_name
+    expiry_txt = sub.expiry_date.strftime("%d-%m-%Y")
+    if days_left < 0:
+        state, message = "expired", f"{name} subscription expired on {expiry_txt}. Please renew."
+    elif days_left == 0:
+        state, message = "expiring", f"{name} subscription expires today ({expiry_txt}). Please renew."
+    elif days_left <= (sub.notify_before_days or 7):
+        unit = "day" if days_left == 1 else "days"
+        state, message = "expiring", f"{name} subscription expires in {days_left} {unit}. Please renew."
+    else:
+        state, message = "ok", f"{name} subscription is active until {expiry_txt}."
+    return {
+        "id": sub.id,
+        "api_name": name,
+        "api_url": sub.api_url,
+        "amount": float(sub.amount) if sub.amount is not None else None,
+        "recharge_date": sub.recharge_date.isoformat() if sub.recharge_date else None,
+        "expiry_date": sub.expiry_date.isoformat(),
+        "notify_before_days": sub.notify_before_days,
+        "is_active": sub.is_active,
+        "days_left": days_left,
+        "status": state,
+        "message": message,
+    }
+
+
+def _parse_sub_date(value):
+    from datetime import datetime as _dt
+    if not value:
+        return None
+    return _dt.strptime(str(value)[:10], "%Y-%m-%d").date()
+
+
+class SubscriptionExpiryAlerts(APIView):
+    """GET: only subscriptions that are expiring soon or expired -> admin popup (call on every admin login / app load)."""
+
+    def get(self, request):
+        from datetime import date as _date
+        today = _date.today()
+        subs = models.ThirdPartySubscription.objects.filter(is_active=1).order_by('expiry_date')
+        alerts = [i for i in (_subscription_info(s, today) for s in subs) if i["status"] != "ok"]
+        return Response({"status": "success", "count": len(alerts), "alerts": alerts})
+
+
+class ThirdPartySubscriptionList(APIView):
+    """GET: all subscriptions with expiry dates and days left."""
+
+    def get(self, request):
+        from datetime import date as _date
+        today = _date.today()
+        subs = models.ThirdPartySubscription.objects.all().order_by('expiry_date')
+        return Response({"status": "success", "data": [_subscription_info(s, today) for s in subs]})
+
+
+class ThirdPartySubscriptionCreate(APIView):
+    """POST: api_name, expiry_date (YYYY-MM-DD) required; api_url, amount, recharge_date, notify_before_days optional."""
+
+    def post(self, request):
+        from datetime import date as _date
+        d = request.data
+        try:
+            expiry = _parse_sub_date(d.get("expiry_date"))
+            recharge = _parse_sub_date(d.get("recharge_date"))
+        except ValueError:
+            return Response({"status": "error", "message": "Dates must be YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
+        if not d.get("api_name") or not expiry:
+            return Response({"status": "error", "message": "api_name and expiry_date are required"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        sub = models.ThirdPartySubscription.objects.create(
+            api_name=d.get("api_name"), api_url=d.get("api_url"), amount=d.get("amount") or None,
+            recharge_date=recharge, expiry_date=expiry, notify_before_days=d.get("notify_before_days") or 7,
+        )
+        return Response({"status": "success", "data": _subscription_info(sub, _date.today())},
+                        status=status.HTTP_201_CREATED)
+
+
+class ThirdPartySubscriptionUpdate(APIView):
+    """PUT/PATCH: update any field. To renew, send the new recharge_date and expiry_date."""
+
+    def put(self, request, pk):
+        from datetime import date as _date
+        try:
+            sub = models.ThirdPartySubscription.objects.get(pk=pk)
+        except models.ThirdPartySubscription.DoesNotExist:
+            return Response({"status": "error", "message": "Not found"}, status=status.HTTP_404_NOT_FOUND)
+        d = request.data
+        try:
+            if "expiry_date" in d:
+                sub.expiry_date = _parse_sub_date(d.get("expiry_date")) or sub.expiry_date
+            if "recharge_date" in d:
+                sub.recharge_date = _parse_sub_date(d.get("recharge_date"))
+        except ValueError:
+            return Response({"status": "error", "message": "Dates must be YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
+        for f in ("api_name", "api_url", "amount", "notify_before_days", "is_active"):
+            if f in d:
+                setattr(sub, f, d.get(f))
+        sub.save()
+        return Response({"status": "success", "data": _subscription_info(sub, _date.today())})
+
+    patch = put
+# =================== END THIRD-PARTY SUBSCRIPTION EXPIRY REMINDERS ===================
+
+
+# =================== PUSH NOTIFICATION CAMPAIGNS (admin) ===================
+def _parse_schedule(value):
+    """'2026-11-14 10:30' (admin local time) -> aware datetime, or None if invalid."""
+    from datetime import datetime as _dt
+    if not value:
+        return None
+    text = str(value).strip().replace("T", " ")[:19]
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return timezone.make_aware(_dt.strptime(text, fmt), timezone.get_current_timezone())
+        except ValueError:
+            continue
+    return None
+
+
+def _campaign_dict(c):
+    try:
+        filters = json.loads(c.filters or "{}")
+    except ValueError:
+        filters = {}
+    return {
+        "id": c.id,
+        "campaign_name": c.campaign_name,
+        "title": c.title,
+        "campaign_type": c.campaign_type,
+        "message": c.message,
+        "filters": filters,
+        "send_mode": c.send_mode,
+        "scheduled_at": timezone.localtime(c.scheduled_at).isoformat() if c.scheduled_at else None,
+        "status": c.status,
+        "total_audience": c.total_audience,
+        "sent_count": c.sent_count,
+        "failed_count": c.failed_count,
+        "note": c.note,
+        "created_by": c.created_by,
+        "created_at": timezone.localtime(c.created_at).isoformat() if c.created_at else None,
+        "sent_at": timezone.localtime(c.sent_at).isoformat() if c.sent_at else None,
+    }
+
+
+def _apply_campaign_fields(camp, data, partial=False):
+    """Copy request fields onto a campaign. Returns an error message or None."""
+    for field in ("campaign_name", "title", "message"):
+        if field in data or not partial:
+            val = (data.get(field) or "").strip()
+            if not val:
+                return f"{field} is required"
+            setattr(camp, field, val)
+    if "campaign_type" in data:
+        camp.campaign_type = data.get("campaign_type")
+    if "filters" in data:
+        filters = data.get("filters") or {}
+        if not isinstance(filters, dict):
+            return "filters must be an object"
+        camp.filters = json.dumps(filters)
+    if "created_by" in data and not camp.created_by:
+        camp.created_by = data.get("created_by")
+
+    mode = data.get("send_mode") or (camp.send_mode if partial else "now")
+    if mode not in ("now", "later", "draft"):
+        return "send_mode must be now, later or draft"
+    camp.send_mode = mode
+    if mode == "later":
+        when = _parse_schedule(data.get("scheduled_at")) if "scheduled_at" in data else camp.scheduled_at
+        if not when:
+            return "scheduled_at is required (YYYY-MM-DD HH:MM) for send_mode later"
+        if when <= timezone.now():
+            return "scheduled_at must be in the future"
+        camp.scheduled_at = when
+        camp.status = "scheduled"
+    elif mode == "draft":
+        camp.scheduled_at = None
+        camp.status = "draft"
+    else:
+        camp.scheduled_at = None
+        camp.status = "draft"   # will be claimed and sent right away
+    return None
+
+
+class CampaignAudienceCount(APIView):
+    """POST filters -> how many users will receive the push (only users with a push token)."""
+
+    def post(self, request):
+        from accounts.campaign_utils import build_audience, normalize_token
+        filters = request.data.get("filters") or {}
+        rows = build_audience(filters)
+        valid = [r for r in rows if normalize_token(r.get("fcm_token"))]
+        return Response({"status": "success", "count": len(valid),
+                         "sample_profile_ids": [r["ProfileId"] for r in valid[:10]]})
+
+
+class CampaignCreate(APIView):
+    """POST: create a campaign. send_mode: now (sent immediately) / later (needs scheduled_at) / draft."""
+
+    def post(self, request):
+        from accounts.campaign_utils import run_campaign
+        camp = models.Campaign()
+        error = _apply_campaign_fields(camp, request.data)
+        if error:
+            return Response({"status": "error", "message": error}, status=status.HTTP_400_BAD_REQUEST)
+        camp.save()
+        if camp.send_mode == "now":
+            camp = run_campaign(camp.id)
+        return Response({"status": "success", "data": _campaign_dict(camp)}, status=status.HTTP_201_CREATED)
+
+
+class CampaignList(APIView):
+    """GET: all campaigns, newest first. Optional ?status=scheduled"""
+
+    def get(self, request):
+        qs = models.Campaign.objects.all().order_by('-id')
+        if request.query_params.get("status"):
+            qs = qs.filter(status=request.query_params["status"])
+        return Response({"status": "success", "data": [_campaign_dict(c) for c in qs[:200]]})
+
+
+class CampaignDetail(APIView):
+    """GET: one campaign with its send log. PUT: edit a draft/scheduled campaign."""
+
+    def get(self, request, pk):
+        try:
+            camp = models.Campaign.objects.get(pk=pk)
+        except models.Campaign.DoesNotExist:
+            return Response({"status": "error", "message": "Not found"}, status=status.HTTP_404_NOT_FOUND)
+        logs = models.CampaignLog.objects.filter(campaign_id=pk).order_by('-id')[:200]
+        return Response({"status": "success", "data": _campaign_dict(camp), "logs": [
+            {"profile_id": l.profile_id, "status": l.status, "error": l.error} for l in logs]})
+
+    def put(self, request, pk):
+        from accounts.campaign_utils import run_campaign
+        try:
+            camp = models.Campaign.objects.get(pk=pk)
+        except models.Campaign.DoesNotExist:
+            return Response({"status": "error", "message": "Not found"}, status=status.HTTP_404_NOT_FOUND)
+        if camp.status not in ("draft", "scheduled"):
+            return Response({"status": "error", "message": f"A {camp.status} campaign cannot be edited"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        error = _apply_campaign_fields(camp, request.data, partial=True)
+        if error:
+            return Response({"status": "error", "message": error}, status=status.HTTP_400_BAD_REQUEST)
+        camp.save()
+        if camp.send_mode == "now":
+            camp = run_campaign(camp.id)
+        return Response({"status": "success", "data": _campaign_dict(camp)})
+
+    patch = put
+
+
+class CampaignSendNow(APIView):
+    """POST: send a draft or scheduled campaign right now."""
+
+    def post(self, request, pk):
+        from accounts.campaign_utils import run_campaign
+        if not models.Campaign.objects.filter(pk=pk).exists():
+            return Response({"status": "error", "message": "Not found"}, status=status.HTTP_404_NOT_FOUND)
+        camp = run_campaign(pk)
+        return Response({"status": "success", "data": _campaign_dict(camp)})
+
+
+class CampaignCancel(APIView):
+    """POST: cancel a scheduled or draft campaign."""
+
+    def post(self, request, pk):
+        updated = models.Campaign.objects.filter(pk=pk, status__in=["draft", "scheduled"]).update(status="cancelled")
+        if not updated:
+            return Response({"status": "error", "message": "Only draft or scheduled campaigns can be cancelled"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        return Response({"status": "success"})
+# =================== END PUSH NOTIFICATION CAMPAIGNS ===================

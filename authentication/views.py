@@ -6,6 +6,7 @@ from rest_framework.views import APIView,status
 from . import models
 from rest_framework import status
 from . import serializers
+from .delight_restrictions import is_delight_restricted, is_delight_profile, delight_restricted_response
 import json
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
@@ -104,7 +105,7 @@ from django.conf import settings
 from accounts.models import AdminNotification
 
 WKIMG = "/home/site/wwwroot/bin/wkhtmltoimage"
-# WKIMG = "/app/bin/wkhtmltoimage"
+
 imgconfig = imgkit.config(wkhtmltoimage=WKIMG)
 
 
@@ -2542,7 +2543,9 @@ class Get_profile_intrests_list(APIView):
         if serializer.is_valid():
             profile_id = serializer.validated_data.get('profile_id')
             try:
-                fetch_data = models.Express_interests.objects.filter(profile_to=profile_id,status=1)
+                # fetch_data = models.Express_interests.objects.filter(profile_to=profile_id,status=1)
+                delight_ids = models.Registration1.objects.filter(Plan_id=16).values_list('ProfileId', flat=True)
+                fetch_data = models.Express_interests.objects.filter(profile_to=profile_id,status=1).exclude(profile_from__in=delight_ids)
                 if fetch_data.exists():
                     profile_ids = fetch_data.values_list('profile_from', flat=True)
                     profile_details = get_profile_details(profile_ids)
@@ -5066,6 +5069,43 @@ def Get_image_profile(user_profile_id):
 
 
 
+# ---------------- Online / Offline status ----------------
+ONLINE_WINDOW_MINUTES = 5
+
+
+def get_online_status_map(profile_ids):
+    """{ProfileId: True/False}. Online = last_seen within ONLINE_WINDOW_MINUTES (DB time)."""
+    ids = list({str(p) for p in profile_ids if p})
+    if not ids:
+        return {}
+    try:
+        placeholders = ",".join(["%s"] * len(ids))
+        with connection.cursor() as cur:
+            cur.execute(
+                f"SELECT ProfileId, last_seen >= (NOW() - INTERVAL {int(ONLINE_WINDOW_MINUTES)} MINUTE) "
+                f"FROM logindetails WHERE ProfileId IN ({placeholders})", ids)
+            return {row[0]: bool(row[1]) for row in cur.fetchall()}
+    except Exception:
+        return {}
+
+
+def online_status_label(is_online):
+    return "Online" if is_online else "Offline"
+
+
+class UpdateLastSeenView(APIView):
+    """Heartbeat: frontend calls this every ~1 minute while the user is logged in. POST profile_id"""
+
+    def post(self, request):
+        profile_id = request.data.get('profile_id')
+        if not profile_id:
+            return Response({"status": "error", "message": "profile_id is required"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        with connection.cursor() as cur:
+            cur.execute("UPDATE logindetails SET last_seen = NOW() WHERE ProfileId = %s", [str(profile_id)])
+        return Response({"status": "success"}, status=status.HTTP_200_OK)
+
+
 class Get_prof_list_match(APIView):
 
     def post(self, request):
@@ -5156,6 +5196,7 @@ class Get_prof_list_match(APIView):
             
             # timming = datetime.now()
 
+            online_map = get_online_status_map([d.get("ProfileId") for d in profile_details])
             print("Execution time before loop ",datetime.now())
 
             if profile_details:                
@@ -5227,7 +5268,9 @@ class Get_prof_list_match(APIView):
                         # "wish_list":Get_wishlist(profile_id,detail.get("ProfileId")),
                         "wish_list": 1 if profile_to in wishlisted_ids else 0,
                         "verified":detail.get('Profile_verified'),
-                        "viewed_date" : viewed_date_dict.get(detail.get("ProfileId"))
+                        "viewed_date" : viewed_date_dict.get(detail.get("ProfileId")),
+                        "is_online": online_map.get(detail.get("ProfileId"), False),
+                        "online_status": online_status_label(online_map.get(detail.get("ProfileId"), False))
                     })
                 
                 print("Execution time after loop ",datetime.now())
@@ -5262,6 +5305,9 @@ class Get_profile_det_match_old(APIView):
       profile_id = request.data.get('profile_id')
       user_profile_id = request.data.get('user_profile_id')
       page_id = request.data.get('page_id')
+
+      if is_delight_restricted(user_profile_id, profile_id):
+          return delight_restricted_response()
     
     #   print('match_profile_id',user_profile_id)
     
@@ -5767,13 +5813,723 @@ def check_visibility(from_profile, to_profile):
         return True
 
 class Get_profile_det_match(APIView):
-     
-        def post(self, request):
+    # Cache settings (seconds)
+    PROFILE_CACHE_TTL = 60
+    PERMISSION_CACHE_TTL = 300
+    
+    @lru_cache(maxsize=128)
+    def _get_cached_permission(self, profile_id, permission_type):
+        """Cached permission check with fallback to DB"""
+        cache_key = f"perm_{profile_id}_{permission_type}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+        result = get_permission_limits(profile_id, permission_type)
+        cache.set(cache_key, result, self.PERMISSION_CACHE_TTL)
+        return result
+
+    def _get_cached_profile(self, profile_id):
+        """Fetch profile with optimized queries and caching"""
+        cache_key = f"profile_full_{profile_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+            
+        # Optimized query with prefetching
+        profile = get_profile_details([profile_id])
+        if not profile:
+            return None
+            
+        cache.set(cache_key, profile[0], self.PROFILE_CACHE_TTL)
+        return profile[0]
+
+    def post(self, request):
+
+        if is_delight_restricted(request.data.get('user_profile_id'), request.data.get('profile_id')):
+            return delight_restricted_response()
         
+        from_profile = get_object_or_404(models.Registration1, ProfileId=request.data['profile_id'])
+        to_profile = get_object_or_404(models.Registration1, ProfileId=request.data['user_profile_id'])
+ 
+        # if from_profile.Gender == to_profile.Gender:
+        if from_profile.Gender.lower() == to_profile.Gender.lower():
             return JsonResponse(
-                {'status': 'failure', 'message': 'Please install the latest version of the app from the Play Store to continue viewing the profile details page.'},
+            {'status': 'failure', 'message': 'Cant view the same Gender Profile'},
+            status=status.HTTP_201_CREATED
+        )
+
+
+        if from_profile.Status==0:
+            return JsonResponse(
+            {'status': 'failure', 'message': 'Your Profile is not activated Yet'},
+            status=status.HTTP_201_CREATED
+        )
+ 
+ 
+        start_time = time.time()
+        
+        # 1. Initial Validation
+        serializer = serializers.GetproflistSerializer_details(data=request.data)
+        if not serializer.is_valid():
+            return JsonResponse(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        profile_id = request.data['profile_id']
+        user_profile_id = request.data['user_profile_id']
+        page_id = request.data.get('page_id', '1')
+        if check_visibility(profile_id, user_profile_id) is False:
+            return JsonResponse(
+                {'status': 'failure', 'message': 'Profile visibility restricted'},
                 status= status.HTTP_403_FORBIDDEN
             )
+
+        # 2. Check View Limits
+        if not (can_get_viewd_profile_count(profile_id, user_profile_id) or 
+            (page_id and int(page_id) != 1)):
+            try:
+                plan_id = str(from_profile.Plan_id) 
+
+                if plan_id in {'6', '7', '8', '9'}:
+                    message = "You have reached your profile viewing limit."
+                else:
+                    message = (
+                        "Today’s view limit has been reached.Please log in tomorrow to view more new profiles.You can still revisit profiles you’ve already viewed."
+                    )
+            except Exception:
+                message = "Limit has been reached."
+            return JsonResponse(
+                {'status': 'failure', 'message': message}, 
+                status=status.HTTP_201_CREATED
+            )
+
+        # 3. Get Profiles with Caching
+        my_profile = self._get_cached_profile(profile_id)
+        user_profile = self._get_cached_profile(user_profile_id)
+        
+        if user_profile['pstatus'] in [2, 3, 4]:
+            # print('profile Deleted')
+            return JsonResponse(
+                {'status': 'failure', 'message': 'This profile is currently not available.'},
+                status=status.HTTP_200_OK
+            )
+        
+        if not my_profile or not user_profile:
+            return JsonResponse(
+                {'status': 'failure', 'message': 'Profile not found'},
+                status=status.HTTP_404_NOT_FOUND
+            )
+        
+
+        # 4. Get Permissions
+        permissions = {
+            'photo_viewing': self._get_cached_permission(profile_id, 'photo_viewing'),
+            'vys_assist': self._get_cached_permission(profile_id, 'vys_assist'),
+            'contact_details': self._get_cached_permission(profile_id, 'contact_details'),
+            'horoscope_grid': self._get_cached_permission(profile_id, 'horoscope_grid_details'),
+            'eng_print': self._get_cached_permission(profile_id, 'eng_print')
+        }
+
+        # 5. Prepare Response Data (Maintaining Original Structure)
+        response_data = {
+            "encrypted_profile_id":signing.dumps(user_profile_id),
+            "My_profile_id":signing.dumps(profile_id),
+            "basic_details": self._prepare_basic_details_full(my_profile, user_profile, permissions),
+            "photo_protection": user_profile['Photo_protection'],
+            "photo_request": self._get_photo_request_status(user_profile),
+            "user_images": self._get_profile_images(
+                user_profile['ProfileId'],
+                my_profile['Gender'],
+                permissions['photo_viewing'],
+                user_profile['Photo_protection']
+            ),
+            "personal_details": self._prepare_personal_details_full(user_profile),
+            "education_details": self._prepare_education_details_full(user_profile),
+            "family_details": self._prepare_family_details_full(user_profile),
+            "horoscope_details": self._prepare_horoscope_details_full(user_profile, permissions['horoscope_grid'])
+        }
+
+        # 6. Add Contact Details if Permitted
+        if permissions['contact_details']:
+            response_data["contact_details"] = self._prepare_contact_details_full(user_profile)
+
+        logger.info(f"Profile API executed in {time.time() - start_time:.2f}s")
+        return JsonResponse(response_data, status=status.HTTP_200_OK)
+
+    # Full Detail Preparation Helpers (Maintaining Original Structure)
+    def _prepare_basic_details_full(self, my_profile, user_profile, permissions):
+        """Maintains all original basic_details fields"""
+        return {
+            "profile_id": user_profile['ProfileId'],
+            "profile_name": user_profile['Profile_name'],
+            "age": calculate_age(user_profile['Profile_dob']),
+            "weight": user_profile.get('weight', '0'),
+            # "height": user_profile['Profile_height'],
+            "height": get_height_info(user_profile['Profile_height']),
+            "star": user_profile['star_name'],
+            "padham":user_profile['padham'],
+            "profession": self._get_profession_name(user_profile.get('profession')),
+            "education": f"{self._get_education_level(user_profile.get('highest_education'))} {self._get_field_of_study(user_profile.get('field_ofstudy'))}".strip(),
+            "degeree":self._get_degree_name(user_profile.get('degree'),user_profile.get('other_degree')),
+            "about": user_profile.get('about_self', ''),
+            "gothram": user_profile.get('suya_gothram', ''),
+            "horoscope_available": 1 if user_profile.get('horoscope_file_admin') and permissions['eng_print'] else 0,
+            "horoscope_available_text": "Horoscope Available" if user_profile.get('horoscope_file_admin') and permissions['eng_print'] else "Not available",
+            "horoscope_link": f"{settings.MEDIA_URL}{user_profile['horoscope_file_admin']}" if user_profile.get('horoscope_file_admin') and permissions['eng_print'] else '',
+            "user_status": self._get_user_status(user_profile['Last_login_date']),
+            "is_online": get_online_status_map([user_profile['ProfileId']]).get(user_profile['ProfileId'], False),
+            "online_status": online_status_label(get_online_status_map([user_profile['ProfileId']]).get(user_profile['ProfileId'], False)),
+            "verified": user_profile['Profile_verified'],
+            # "last_visit": self._format_last_visit(user_profile['Last_login_date']),
+            "last_visit":'('+ self._get_det_prof_viewed_datetime(my_profile,user_profile['ProfileId']).strftime("%b %d, %Y") +')',
+            "user_profile_views": count_records(models.Profile_visitors, {'status': 1, 'viewed_profile': user_profile['ProfileId']}),
+            "wish_list": Get_wishlist(my_profile['ProfileId'], user_profile['ProfileId']),
+            "express_int": Get_expressstatus(my_profile['ProfileId'], user_profile['ProfileId']),
+            "personal_notes": Get_personalnotes_value(my_profile['ProfileId'], user_profile['ProfileId']),
+            "matching_score": get_matching_score_util(
+                my_profile['birthstar_name'],
+                my_profile['birth_rasi_name'],
+                user_profile['birthstar_name'],
+                user_profile['birth_rasi_name'],
+                my_profile['Gender']
+            ),
+            "plan_subscribed": 1 if my_profile['Plan_id'] and models.PlanDetails.objects.filter(id=my_profile['Plan_id']).exists() else 0,
+            "vysy_assist_enable": permissions['vys_assist'],
+            "vys_assits": self._has_vysya_assist(my_profile['ProfileId'], user_profile['ProfileId']),
+            "vys_list": self._get_vysya_assist_data(my_profile['ProfileId'], user_profile['ProfileId'])
+        }
+
+    def _prepare_personal_details_full(self, profile_data):
+        """Maintains all original personal_details fields"""
+        return {
+            "profile_name": profile_data['Profile_name'],
+            "gender": profile_data['Gender'],
+            "age": calculate_age(profile_data['Profile_dob']),
+            "dob": format_date_of_birth(profile_data['Profile_dob']),
+            "place_of_birth": profile_data.get('place_of_birth', ''),
+            "time_of_birth": format_time_am_pm(profile_data.get('time_of_birth', '')),
+            # "height": profile_data['Profile_height'],
+            "height": get_height_info(profile_data['Profile_height']),
+            "marital_status": self._get_marital_status(profile_data.get('Profile_marital_status')),
+            "blood_group": profile_data.get('blood_group', ''),
+            "about_self": profile_data.get('about_self', ''),
+            "complexion": self._get_complexion(profile_data.get('Profile_complexion')),
+            "hobbies": profile_data.get('hobbies', ''),
+            "physical_status": "No" if profile_data.get('Pysically_changed', 0) == 0 
+                          else "1" if profile_data.get('Pysically_changed', 0) == 1 
+                          else profile_data.get('Pysically_changed', 0),
+            "eye_wear": map_eye_wear(profile_data.get('eye_wear', '0')),
+            "weight": profile_data.get('weight', '0'),
+            "body_type": profile_data.get('body_type', ''),
+            "profile_created_by": self._get_profile_creator(profile_data.get('Profile_for'))
+        }
+
+    def _prepare_education_details_full(self, profile_data):
+        """Maintains all original education_details fields"""
+        return {
+            "education_level": f"{self._get_education_level(profile_data.get('highest_education'))} {self._get_field_of_study(profile_data.get('field_ofstudy'))}".strip(),
+            "education_detail": " ",
+            "ug_degeree": get_degree(profile_data.get('ug_degeree', '')),
+            "about_education": profile_data.get('about_edu', ''),
+            "profession": self._get_profession_name(profile_data.get('profession')),
+            "degeree":self._get_degree_name(profile_data.get('degree'),profile_data.get('other_degree')),
+            "designation": profile_data.get('designation', ''),
+            "company_name": profile_data.get('company_name', ''),
+            "business_name": profile_data.get('business_name', ''),
+            "business_address": profile_data.get('business_address', ''),
+            "annual_income": self._get_annual_income(profile_data.get('anual_income')),
+            "gross_annual_income": profile_data.get('actual_income', ''),
+            "place_of_stay": get_place_of_work(profile_data)
+        }
+
+    def _prepare_family_details_full(self, profile_data):
+        """Maintains all original family_details fields"""
+        return {
+            "about_family": profile_data.get('about_family', ''),
+            "father_name": profile_data.get('father_name', ''),
+            "father_occupation": profile_data.get('father_occupation', ''),
+            "mother_name": profile_data.get('mother_name', ''),
+            "mother_occupation": profile_data.get('mother_occupation', ''),
+            "family_status": self._get_family_status(profile_data.get('family_status')),
+            "no_of_sisters": profile_data.get('no_of_sister', '0'),
+            "no_of_brothers": profile_data.get('no_of_brother', '0'),
+            "no_of_sis_married": profile_data.get('no_of_sis_married', '0'),
+            "no_of_bro_married": profile_data.get('no_of_bro_married', '0'),
+            "property_details": profile_data.get('property_details', ''),
+            "father_alive": profile_data.get('father_alive'),
+            "mother_alive": profile_data.get('mother_alive'),
+        }
+
+    def _prepare_horoscope_details_full(self, profile_data, horoscope_permission):
+        """Maintains all original horoscope_details fields"""
+        details = {
+            "rasi": get_primary_sign(self._get_rasi_name(profile_data.get('birth_rasi_name'))),
+            "star_name": self._get_star_name(profile_data.get('birthstar_name')),
+            "lagnam": get_primary_sign(self._get_lagnam_didi(profile_data.get('lagnam_didi'))),
+            "nallikai": profile_data.get('nalikai', ''),
+            "didi": profile_data.get('didi', ''),
+            "surya_gothram": profile_data.get('suya_gothram', ''),
+            "dasa_name": get_dasa_name(profile_data.get('dasa_name', '')),
+            "dasa_balance": dasa_format_date(profile_data.get('dasa_balance', '')),
+            "chevvai_dosham": self._format_dosham_value(profile_data.get('chevvai_dosaham', 0)),
+            "sarpadosham": self._format_dosham_value(profile_data.get('ragu_dosham', 0)),
+            "madulamn": profile_data.get('madulamn', ''),
+            "padham": profile_data.get('padham', ''),
+        }
+        
+        if horoscope_permission:
+            details.update({
+                "rasi_kattam": profile_data.get('rasi_kattam', ''),
+                "amsa_kattam": profile_data.get('amsa_kattam', '')
+            })
+        
+        return details
+
+
+
+    def _has_vysya_assist(self, profile_from, profile_to):
+        """Check if Vysya assist exists with caching"""
+        cache_key = f"vys_exists_{profile_from}_{profile_to}"
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+        
+        exists = models.Profile_vysassist.objects.filter(
+            profile_from=profile_from,
+            profile_to=profile_to
+        ).exists()
+        cache.set(cache_key, exists, 300)  # Cache for 5 minutes
+        return exists
+
+    def _get_vysya_assist_data(self, profile_from, profile_to):
+        """Get Vysya assist data with caching"""
+        cache_key = f"vys_data_{profile_from}_{profile_to}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+       
+        try:
+            assist = models.Profile_vysassist.objects.filter(
+                profile_from=profile_from,
+                profile_to=profile_to
+            ).first()
+ 
+            if not assist:
+                return None
+ 
+            # 🔹 Manually get followups from ProfileVysAssistFollowup model
+            followups = models.ProfileVysAssistFollowup.objects.filter(
+                assist_id=assist.id
+            ).order_by('-update_at')[:5]
+ 
+            # 🔹 Serialize followup data (if exists)
+            if followups.exists():
+                data = serializers.ProfileVysAssistFollowupSerializer(followups, many=True).data
+            else:
+                # No followups found → show the default assist message
+                data = [{
+                    "comments": f"{assist.to_message} (Request sent)",
+                    "update_at": assist.req_datetime
+                }]
+ 
+            # Cache for 5 minutes
+            cache.set(cache_key, data, 300)
+            return data
+ 
+        except Exception as e:
+            logger.error(f"Vysya assist error: {str(e)}")
+            return None
+ 
+
+
+
+    def _prepare_contact_details_full(self, profile_data):
+        """Maintains all original contact_details fields"""
+        return {
+            "address": profile_data.get('Profile_address', ''),
+            "city": get_city_name(profile_data.get('Profile_city')),
+            "district": get_district_name(profile_data.get('Profile_district')),
+            "state": get_state_name(profile_data.get('Profile_state')),
+            "country": get_country_name(profile_data.get('Profile_country')),
+            "phone": profile_data.get('Profile_alternate_mobile', ''),
+            "mobile": profile_data.get('Mobile_no', ''),
+            "whatsapp": profile_data.get('Profile_whatsapp', ''),
+            "email": profile_data.get('EmailId', '')
+        }
+    
+    def _get_profession_name(self, profession_id):
+        """Get profession name with caching"""
+        if not profession_id:
+            return None
+        cache_key = f"prof_{profession_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        try:
+            profession = models.Profespref.objects.filter(
+                RowId=profession_id
+            ).values_list('profession', flat=True).first()
+            cache.set(cache_key, profession, 3600)  # Cache for 1 hour
+            return profession
+        except Exception:
+            return None
+    
+    def _get_degree_name(self, degree_ids, other_degree):
+
+        # print('degree_ids',degree_ids)
+        # print('other_degree',other_degree)
+        """Get degree names with caching"""
+        if not degree_ids:
+            # If only other_degree is provided, return it directly
+            return other_degree if other_degree else None
+
+        # Make a consistent cache key
+        cache_key = f"prof_{degree_ids}_{other_degree or ''}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+
+        try:
+            
+            # Convert comma-separated IDs into list of integers
+            id_list = [int(x) for x in str(degree_ids).split(',') if x.strip().isdigit()]
+            id_list = [x for x in id_list if x != 86]
+
+            # Fetch all degree names
+            degree_names = list(
+                models.Profileedu_degree.objects.filter(id__in=id_list)
+                .values_list("degeree_name", flat=True)
+            )
+
+            print('degree_names',degree_names)
+            
+
+
+            # Append other_degree if provided
+            if other_degree:
+                degree_names.append(other_degree)
+
+            
+            print('appended other_degree',degree_names)
+
+            # Join into comma-separated string
+            final_names = ", ".join(degree_names) if degree_names else None
+
+            # Cache result
+            cache.set(cache_key, final_names, 3600)  # Cache for 1 hour
+            return final_names
+
+        except Exception:
+            return None
+
+    
+
+    def _get_education_level(self, education_id):
+        """Get education level with caching"""
+        if not education_id:
+            return ''
+        cache_key = f"edu_{education_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        try:
+            education = models.Edupref.objects.filter(
+                RowId=education_id
+            ).values_list('EducationLevel', flat=True).first() or ''
+            cache.set(cache_key, education, 3600)
+            return education
+        except Exception:
+            return ''
+
+    def _get_field_of_study(self, field_id):
+        """Get field of study with caching"""
+        if not field_id:
+            return ''
+        cache_key = f"field_{field_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        try:
+            field = models.Profilefieldstudy.objects.filter(
+                id=field_id
+            ).values_list('field_of_study', flat=True).first() or ''
+            cache.set(cache_key, field, 3600)
+            return field
+        except Exception:
+            return ''
+
+    def _get_user_status(self, last_login):
+        """Determine user activity status with caching"""
+        if not last_login or last_login == '0000-00-00 00:00:00':
+            return "Newly registered"
+        
+        cache_key = f"status_{last_login}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        
+        try:
+            one_month_ago = timezone.now() - timedelta(days=30)
+            status = "Active User" if last_login > one_month_ago else "In Active User"
+            cache.set(cache_key, status, 3600)
+            return status
+        except Exception:
+            return "Newly registered"
+
+    def _format_last_visit(self, last_login):
+        """Format last visit date with caching"""
+        if not last_login or last_login == '0000-00-00 00:00:00':
+            return ''
+        
+        cache_key = f"lastvisit_{last_login}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        
+        try:
+            formatted = last_login.strftime("(%B %d, %Y)")
+            cache.set(cache_key, formatted, 3600)
+            return formatted
+        except Exception:
+            return ''
+    
+    def _get_det_prof_viewed_datetime(self,profile_id,opposite_id):
+        """
+        Returns the datetime when the given profile_id viewed the opposite_id.
+        If not found, returns the current datetime.
+        """
+        visitor = models.Profile_visitors.objects.filter(
+            profile_id=profile_id,
+            viewed_profile=opposite_id
+        ).values_list('datetime', flat=True).first()
+
+        # Return the found datetime or current datetime if not exists
+        return visitor or timezone.now()
+
+    def dosham_value_formatter(self,value):
+            if isinstance(value, str):
+                        return {"0": "Unknown", "1": "Yes", "2": "No"}.get(value, value)
+            elif isinstance(value, int):
+                        return {0: "Unknown", 1: "Yes", 2: "No"}.get(value, value)
+            return value
+    
+    def _prepare_vysya_assist(self, profile_from, profile_to):
+        """Optimized Vysya assist data loading"""
+        try:
+            assist = models.Profile_vysassist.objects.filter(
+                profile_from=profile_from,
+                profile_to=profile_to
+            ).prefetch_related(
+                Prefetch('followups', 
+                    queryset=models.ProfileVysAssistFollowup.objects
+                        .order_by('-update_at')[:5]  # Limit to 5 most recent
+                )
+            ).first()
+
+            if not assist:
+                return {'vys_assits': False}
+
+            followups = assist.followups.all()
+            return {
+                'vys_assits': True,
+                'vys_list': serializers.ProfileVysAssistFollowupSerializer(
+                    followups, many=True
+                ).data if followups else [{
+                    "comments": f"{assist.to_message} (Request sent)",
+                    "update_at": assist.req_datetime
+                }]
+            }
+        except Exception as e:
+            logger.error(f"Vysya assist error: {str(e)}")
+            return {'vys_assits': False}
+
+    def _get_photo_request_status(self, profile):
+        """Efficient photo request check"""
+        if profile['Photo_protection'] == 1:
+            return 1
+        return 1 if not models.Image_Upload.objects.filter(
+            profile_id=profile['ProfileId']
+        ).exists() else 0
+    def _get_profile_images(self, profile_id, gender, photo_viewing_permission, photo_protection):
+        """Get profile images with appropriate protection settings"""
+        if photo_viewing_permission == 1:
+            
+            return get_profile_image_azure_optimized(profile_id, gender, 'all', photo_protection)
+        return get_profile_image_azure_optimized(profile_id, gender, 'all', 1)
+    
+    def _get_marital_status(self, status_id):
+        """Get marital status with caching"""
+        if not status_id:
+            return None
+        
+        cache_key = f"marital_{status_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        
+        try:
+            status = models.ProfileMaritalstatus.objects.filter(
+                StatusId=status_id
+            ).values_list('MaritalStatus', flat=True).first()
+            cache.set(cache_key, status, 86400)  # Cache for 24 hours
+            return status
+        except Exception:
+            return None
+
+    def _get_complexion(self, complexion_id):
+        """Get complexion description with caching"""
+        if not complexion_id:
+            return None
+        
+        cache_key = f"complexion_{complexion_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        
+        try:
+            complexion = models.Profilecomplexion.objects.filter(
+                complexion_id=complexion_id
+            ).values_list('complexion_desc', flat=True).first()
+            cache.set(cache_key, complexion, 86400)  # Cache for 24 hours
+            return complexion
+        except Exception:
+            return None
+
+    def _get_profile_creator(self, creator_type):
+        """Get profile creator type with caching"""
+        if not creator_type:
+            return None
+        
+        cache_key = f"creator_{creator_type}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        
+        try:
+            creator = models.Profileholder.objects.filter(
+                Mode=creator_type
+            ).values_list('ModeName', flat=True).first()
+            cache.set(cache_key, creator, 86400)  # Cache for 24 hours
+            return creator
+        except Exception:
+            return None
+    
+    def _get_annual_income(self, income_id):
+        """Get formatted annual income with caching"""
+        if not income_id:
+            return ''
+        
+        cache_key = f"income_{income_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        
+        try:
+            income = models.Annualincome.objects.filter(
+                id=income_id
+            ).values_list('income', flat=True).first() or ''
+            cache.set(cache_key, income, 86400)  # Cache for 24 hours
+            return income
+        except Exception:
+            return ''
+
+    def _get_family_status(self, status_id):
+        """Get family status description with caching"""
+        if not status_id:
+            return None
+        
+        cache_key = f"family_status_{status_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        
+        try:
+            status = models.Familystatus.objects.filter(
+                id=status_id
+            ).values_list('status', flat=True).first()
+            cache.set(cache_key, status, 86400)  # Cache for 24 hours
+            return status
+        except Exception:
+            return None
+
+    def _get_rasi_name(self, rasi_id):
+        """Get rasi name with caching"""
+        if not rasi_id:
+            return None
+        
+        cache_key = f"rasi_{rasi_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        
+        try:
+            rasi = models.Rasi.objects.filter(
+                id=rasi_id
+            ).values_list('name', flat=True).first()
+            cache.set(cache_key, rasi, 86400)  # Cache for 24 hours
+            return rasi
+        except Exception:
+            return None
+
+    def _get_star_name(self, star_id):
+        """Get birth star name with caching"""
+        if not star_id:
+            return None
+        
+        cache_key = f"star_{star_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        
+        try:
+            star = models.Birthstar.objects.filter(
+                id=star_id
+            ).values_list('star', flat=True).first()
+            cache.set(cache_key, star, 86400)  # Cache for 24 hours
+            return star
+        except Exception:
+            return None
+
+    def _get_lagnam_didi(self, didi_id):
+        """Get lagnam didi name with caching"""
+        if not didi_id:
+            return None
+        
+        cache_key = f"didi_{didi_id}"
+        cached = cache.get(cache_key)
+        if cached:
+            return cached
+        
+        try:
+            didi = models.Lagnamdidi.objects.filter(
+                id=didi_id
+            ).values_list('name', flat=True).first()
+            cache.set(cache_key, didi, 86400)  # Cache for 24 hours
+            return didi
+        except Exception:
+            return None
+
+    def _format_dosham_value(self, value):
+        """
+        Format dosham values consistently
+        Converts both string and integer inputs to standardized text
+        """
+        if value is None:
+            return "Unknown"
+        
+        if isinstance(value, str):
+            return {
+                "0": "Unknown",
+                "1": "Yes", 
+                "2": "No"
+            }.get(value.strip(), value)
+        
+        if isinstance(value, int):
+            return {
+                0: "Unknown",
+                1: "Yes",
+                2: "No"
+            }.get(value, str(value))
+        
+        return str(value)
 
 
 class Get_profile_det_matchv2(APIView):
@@ -5808,9 +6564,12 @@ class Get_profile_det_matchv2(APIView):
         return profile[0]
 
     def post(self, request):
+
+        if is_delight_restricted(request.data.get('user_profile_id'), request.data.get('profile_id')):
+            return delight_restricted_response()
         
         from_profile = get_object_or_404(models.Registration1, ProfileId=request.data['profile_id'])
-        # to_profile = get_object_or_404(models.Registration1, ProfileId=request.data['user_profile_id'], Plan_id !='16')
+        # to_profile = get_object_or_404(models.Registration1, ProfileId=request.data['user_profile_id'])
         to_profile = get_object_or_404(models.Registration1.objects.exclude(Plan_id='16'),ProfileId=request.data['user_profile_id'])
  
         # if from_profile.Gender == to_profile.Gender:
@@ -5937,6 +6696,8 @@ class Get_profile_det_matchv2(APIView):
             "horoscope_available_text": "Horoscope Available" if user_profile.get('horoscope_file_admin') and permissions['eng_print'] else "Not available",
             "horoscope_link": f"{settings.MEDIA_URL}{user_profile['horoscope_file_admin']}" if user_profile.get('horoscope_file_admin') and permissions['eng_print'] else '',
             "user_status": self._get_user_status(user_profile['Last_login_date']),
+            "is_online": get_online_status_map([user_profile['ProfileId']]).get(user_profile['ProfileId'], False),
+            "online_status": online_status_label(get_online_status_map([user_profile['ProfileId']]).get(user_profile['ProfileId'], False)),
             "verified": user_profile['Profile_verified'],
             # "last_visit": self._format_last_visit(user_profile['Last_login_date']),
             "last_visit":'('+ self._get_det_prof_viewed_datetime(my_profile,user_profile['ProfileId']).strftime("%b %d, %Y") +')',
@@ -13192,6 +13953,13 @@ class Search_byprofile_id(APIView):
         if not search_profile_id:
             return JsonResponse({'status': 'failure', 'message': 'search_profile_id is required.'}, status=status.HTTP_400_BAD_REQUEST)
         
+        # Delight profile: show the Delight message instead of "No records found"
+        # (own profile, or a viewer who is not allowed to see it).
+        if is_delight_profile(search_profile_id):
+            if (str(profile_id).strip().upper() == str(search_profile_id).strip().upper()
+                    or is_delight_restricted(search_profile_id, profile_id)):
+                return delight_restricted_response()
+
         # Need to get gender from logindetails table
         try:
             with connection.cursor() as cursor:
@@ -24215,6 +24983,7 @@ class AllFeaturedProfile(APIView):
                     ON pf.profile_id = l1.ProfileId
                 WHERE LOWER(l1.Gender) = LOWER(%s)
                 AND l1.Status = 1
+                AND (l1.Plan_id IS NULL OR l1.Plan_id <> 16)
                 AND DATE(NOW()) BETWEEN DATE(pf.membership_fromdate) AND DATE(pf.membership_todate)
                 AND CURDATE() BETWEEN pf.boosted_date AND pf.boosted_enddate
                 AND l1.Photo_protection != 1
@@ -24284,6 +25053,9 @@ class AllFeaturedProfile(APIView):
         except Exception as e:
             return JsonResponse({"Status": 0, "message": f"An error occurred: {e}"}, status=status.HTTP_200_OK)
 
+
+
+
 class MarriagesCelebratedCount(APIView):
 
     def get(self, request):
@@ -24307,3 +25079,506 @@ class MarriagesCelebratedCount(APIView):
             "got_married_count": got_married_count,
             "total_marriages_celebrated": total_count
         })
+
+
+# ======================= GOOGLE LOGIN (new) =======================
+from google.oauth2 import id_token as google_id_token
+from google.auth.transport import requests as google_requests
+from django.core import signing as google_signing
+import string as google_string
+
+google_login_logger = logging.getLogger(__name__)
+
+
+class Google_login(APIView):
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request, *args, **kwargs):
+        token_str = request.data.get('id_token') or request.data.get('credential')
+        fcm_token = request.data.get('fcm_token')
+
+        if not token_str:
+            return JsonResponse({'status': 0, 'message': 'Google token is required.'})
+
+        # 1. Verify the token with Google (signature, audience, issuer, expiry)
+        try:
+            idinfo = google_id_token.verify_oauth2_token(
+                token_str,
+                google_requests.Request(),
+                settings.GOOGLE_OAUTH_CLIENT_IDS,
+                clock_skew_in_seconds=10,
+            )
+        except Exception as e:
+            google_login_logger.warning("Google token verification failed: %s", e)
+            return JsonResponse({'status': 0, 'message': 'Invalid Google login. Please try again.'})
+
+        google_sub = idinfo.get('sub')
+        google_email = (idinfo.get('email') or '').strip().lower()
+
+        if not google_sub or not google_email or not idinfo.get('email_verified'):
+            return JsonResponse({'status': 0, 'message': 'Your Google email is not verified.'})
+
+        # 2. Find the profile: first by saved Google ID, then by registered email
+        profile = None
+        identity = models.GoogleIdentity.objects.filter(google_sub=google_sub).first()
+
+        if identity:
+            profile = models.Registration1.objects.filter(ProfileId=identity.profile_id).first()
+        else:
+            matches = list(models.Registration1.objects.filter(EmailId__iexact=google_email))
+            active = [m for m in matches if m.Status in [0, 1]]
+
+            if len(active) == 1:
+                profile = active[0]
+            elif len(active) > 1:
+                return JsonResponse({
+                    'status': 0,
+                    'message': 'Multiple profiles found for this email. Please login with Profile ID or Mobile OTP.'
+                })
+            elif matches:
+                profile = matches[0]   # only Pending/Hidden/Deleted ones; blocked below
+
+        if not profile:
+            # New Google user: give the frontend what it needs to open Registration 1
+            signup_token = google_signing.dumps(
+                {'sub': google_sub, 'email': google_email, 'name': idinfo.get('name') or ''},
+                salt='google-signup'
+            )
+            return JsonResponse({
+                'status': 0,
+                'new_user': True,
+                'message': 'No account found with this Google email. Please register.',
+                'google_email': google_email,
+                'google_name': idinfo.get('name') or '',
+                'signup_token': signup_token,
+            })
+
+        # 3. Same block rule as LoginView
+        if profile.Status in [2, 3, 4]:
+            status_text = {2: "Pending", 3: "Hidden", 4: "Deleted"}[profile.Status]
+            return JsonResponse({
+                'status': 0,
+                'message': f'Your profile is currently {status_text}. For assistance, please contact our support team. 9944851550'
+            })
+
+        profile_id = profile.ProfileId
+
+        # 4. Save / update the Google link (login still works even if this fails)
+        try:
+            link = models.GoogleIdentity.objects.filter(profile_id=profile_id).first()
+            if link:
+                link.google_sub = google_sub
+                link.google_email = google_email
+                link.last_login_at = timezone.now()
+                link.save()
+            else:
+                models.GoogleIdentity.objects.create(
+                    profile_id=profile_id,
+                    google_sub=google_sub,
+                    google_email=google_email,
+                    linked_at=timezone.now(),
+                    last_login_at=timezone.now(),
+                )
+        except Exception as e:
+            google_login_logger.error("Could not save Google link for %s: %s", profile_id, e)
+
+        # 5. Django user + token (same as OTP login)
+        try:
+            user, created = User.objects.get_or_create(username=profile_id)
+        except User.MultipleObjectsReturned:
+            user = User.objects.filter(username=profile_id).order_by('id').first()
+
+        try:
+            token, _ = Token.objects.get_or_create(user=user)
+        except Token.MultipleObjectsReturned:
+            token = Token.objects.filter(user=user).order_by('created').first()
+
+        # 6. Same data as Login_verifyotp
+        notify_count = models.Profile_notification.objects.filter(profile_id=profile_id, is_read=0).count()
+
+        logindetails = models.Registration1.objects.filter(ProfileId=profile_id).first()
+        profile_for = logindetails.Profile_for
+        try:
+            Profile_owner = models.Profileholder.objects.get(Mode=profile_for).ModeName
+        except models.Profileholder.DoesNotExist:
+            Profile_owner = None
+
+        quick_reg = logindetails.quick_registration or 0
+
+        logindetails.Last_login_date = timezone.now()
+        if fcm_token:
+            logindetails.fcm_token = fcm_token
+            logindetails.is_mobile_login = True
+        logindetails.save()
+
+        models.profile_loginLogs(
+            profile_id=profile_id,
+            user_token=token.key,
+            login_datetime=datetime.now(),
+            logout_datetime=None,
+        ).save()
+
+        horodetails = models.Horoscope.objects.filter(profile_id=profile_id).first()
+        profile_images = models.Image_Upload.objects.filter(profile_id=profile_id).first()
+
+        plan_id = logindetails.Plan_id
+        plan_limits_json = ''
+        plan_name = None
+        if plan_id:
+            plan_limits = models.PlanFeatureLimit.objects.filter(plan_id=plan_id)
+            plan_limits_json = serializers.PlanFeatureLimitSerializer(plan_limits, many=True).data
+            try:
+                plan_name = models.PlanDetails.objects.get(id=plan_id).plan_name
+            except models.PlanDetails.DoesNotExist:
+                plan_name = None
+
+        gender = (logindetails.Gender or "").lower()
+        height = logindetails.Profile_height
+        marital_status = logindetails.Profile_marital_status
+
+        profile_planfeature = models.Profile_PlanFeatureLimit.objects.filter(profile_id=profile_id, status=1).first()
+        valid_till = profile_planfeature.membership_todate if profile_planfeature else None
+
+        birth_star_id = ''
+        birth_rasi_id = ''
+        if horodetails:
+            birth_star_id = horodetails.birthstar_name
+            birth_rasi_id = horodetails.birth_rasi_name
+
+        if profile_images:
+            profile_image = profile_images.image.url
+        else:
+            profile_icon = 'men.jpg' if gender == 'male' else 'women.jpg'
+            profile_image = settings.MEDIA_URL + profile_icon
+
+        address_exists = models.Registration1.objects.filter(ProfileId=profile_id).filter(
+            Profile_address__isnull=False).exclude(Profile_address__exact='').first()
+        family_exists = models.Familydetails.objects.filter(profile_id=profile_id).first()
+        horo_exists = models.Horoscope.objects.filter(profile_id=profile_id).first()
+        edu_exists = models.Edudetails.objects.filter(profile_id=profile_id).first()
+        partner_exists = models.Partnerpref.objects.filter(profile_id=profile_id).first()
+
+        profile_completion = 0
+        if not address_exists:
+            profile_completion = 1
+        elif not family_exists:
+            profile_completion = 2
+        elif not horo_exists:
+            profile_completion = 3
+        elif not edu_exists:
+            profile_completion = 4
+        elif not partner_exists:
+            profile_completion = 5
+
+        return JsonResponse({
+            'status': 1,
+            'token': token.key,
+            'profile_id': profile_id,
+            'login_username': logindetails.Profile_name,
+            'message': 'Login Successful',
+            "notification_count": notify_count,
+            "cur_plan_id": plan_id,
+            "plan_name": plan_name,
+            "profile_image": profile_image,
+            "profile_completion": profile_completion,
+            "gender": gender,
+            "height": height,
+            "marital_status": marital_status,
+            "custom_message": 1,
+            "birth_star_id": birth_star_id,
+            "birth_rasi_id": birth_rasi_id,
+            "profile_owner": Profile_owner,
+            "quick_reg": quick_reg,
+            "plan_limits": plan_limits_json,
+            "valid_till": valid_till,
+        }, status=200)
+# ===================== END GOOGLE LOGIN (new) =====================
+
+
+
+# ===================== GOOGLE SIGN-UP (new) =====================
+class Google_signup(APIView):
+    """
+    New user registration using a verified Google email.
+    Same as Registrationstep1, but the email comes from the signed
+    signup_token (given by Google_login) and the password is auto-generated.
+    """
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request, *args, **kwargs):
+        signup_token = request.data.get('signup_token')
+        mobile_country = request.data.get('mobile_country')
+
+        if not signup_token:
+            return JsonResponse({"Status": 0, "message": "Signup token is required."}, status=status.HTTP_200_OK)
+
+        # 1. Read the Google email from the signed token (valid for 15 minutes)
+        try:
+            token_data = google_signing.loads(signup_token, salt='google-signup', max_age=900)
+        except Exception:
+            return JsonResponse({
+                "Status": 0,
+                "message": "Signup session expired. Please login with Google again."
+            }, status=status.HTTP_200_OK)
+
+        google_sub = token_data.get('sub')
+        google_email = (token_data.get('email') or '').strip().lower()
+
+        if models.GoogleIdentity.objects.filter(google_sub=google_sub).exists():
+            return JsonResponse({
+                "Status": 0,
+                "message": "This Google account is already registered. Please login with Google."
+            }, status=status.HTTP_200_OK)
+
+        # 2. Auto-generate the password (the table allows max 20 characters)
+        alphabet = google_string.ascii_letters + google_string.digits
+        password = ''.join(secrets.choice(alphabet) for _ in range(10))
+
+        # 3. Registration 1 data (email and password are NOT taken from the form)
+        form_fields = ['Profile_for', 'Gender', 'Mobile_no', 'Profile_country', 'Profile_state']
+        data = {k: request.data.get(k) for k in form_fields if request.data.get(k) is not None}
+        data['EmailId'] = google_email
+        data['Password'] = password
+
+        serializer = serializers.Registration1Serializer(data=data)
+        if not serializer.is_valid():
+            return JsonResponse({"Status": 0, "errors": serializer.errors}, status=status.HTTP_200_OK)
+
+        serializer.save()
+        mobile_no = serializer.validated_data.get('Mobile_no')
+        Profile_for = serializer.validated_data.get('Profile_for')
+        ProfileId = serializer.validated_data.get('ProfileId')
+        Gender = serializer.validated_data.get('Gender')
+        otp = serializer.validated_data.get('Otp')
+        numbers = serializer.validated_data.get('Mobile_no')
+
+        Profile_Owner = models.Profileholder.objects.get(Mode=Profile_for)
+
+        # 4. Same extra rows as Registrationstep1
+        insert_rowintables = {'profile_id': ProfileId}
+        models.Horoscope.objects.create(**insert_rowintables)
+        models.Familydetails.objects.create(**insert_rowintables)
+        models.Edudetails.objects.create(**insert_rowintables)
+        models.Partnerpref.objects.create(**insert_rowintables)
+        models.ProfileSuggestedPref.objects.create(**insert_rowintables)
+        models.ProfileVisibility.objects.create(**insert_rowintables)
+
+        # 5. Link this Google account to the new profile
+        try:
+            models.GoogleIdentity.objects.create(
+                profile_id=ProfileId,
+                google_sub=google_sub,
+                google_email=google_email,
+                linked_at=timezone.now(),
+                last_login_at=timezone.now(),
+            )
+        except Exception as e:
+            google_login_logger.error("Could not save Google link for %s: %s", ProfileId, e)
+
+        # 6. Email the Profile ID and password (signup never fails because of this email)
+        try:
+            html_content = (
+                "<p>Welcome!</p>"
+                "<p>Your account has been created using your Google email.</p>"
+                f"<p><b>Profile ID:</b> {ProfileId}<br><b>Password:</b> {password}</p>"
+                "<p>You can login with Google, with Mobile OTP, or with Profile ID and this password.</p>"
+            )
+            text_content = (
+                f"Welcome! Your account has been created.\n"
+                f"Profile ID: {ProfileId}\nPassword: {password}\n"
+                f"You can login with Google, Mobile OTP, or Profile ID and password."
+            )
+            send_mail(
+                'Your account details',
+                text_content,
+                settings.DEFAULT_FROM_EMAIL,
+                [google_email],
+                fail_silently=True,
+                html_message=html_content,
+            )
+        except Exception as e:
+            google_login_logger.error("Could not send password email for %s: %s", ProfileId, e)
+
+        # 7. Send the mobile OTP exactly like Registrationstep1
+        if mobile_country == '91':
+            sms_sender = SendSMS()
+            message_id = sms_sender.send_sms(otp, numbers)
+            dlr_status = sms_sender.check_dlr(message_id)
+            available_credit = sms_sender.available_credit()
+
+            response_data = {
+                "message": "OTP sent successfully.",
+                "Send Message Response": message_id,
+                "Delivery Report Status": dlr_status,
+                "Available Credit": available_credit
+            }
+            verify_type = 'Mobile Otp'
+        else:
+            context = {
+                "otp": otp,
+                "ExpiryMinutes": 10,
+                "ProfileName": ProfileId,
+            }
+            html_content = render_to_string('user_api/authentication/registration_otp.html', context)
+            send_mail(
+                'Vysyamala Mobile otp verification',
+                '',
+                settings.DEFAULT_FROM_EMAIL,
+                [google_email],
+                fail_silently=False,
+                html_message=html_content
+            )
+            response_data = {"message": "OTP sent successfully."}
+            verify_type = 'Email Otp'
+
+        return JsonResponse({
+            "Status": 1,
+            "profile_owner": Profile_Owner.ModeName,
+            "response_data": response_data,
+            'Gender': Gender,
+            "Mobile_no": mobile_no,
+            "profile_id": ProfileId,
+            "message": "Registration successful",
+            "verify_type": verify_type
+        }, status=status.HTTP_201_CREATED)
+# =================== END GOOGLE SIGN-UP (new) ===================
+
+# =================== USER PAYMENT HISTORY & INVOICE DOWNLOAD ===================
+def _pay_iso(value):
+    return value.isoformat() if value else None
+
+
+def _pay_num(value):
+    return float(value) if value is not None else 0.0
+
+
+class UserPaymentHistoryView(APIView):
+    """
+    User side: complete payment history of the given profile only.
+    GET/POST  profile_id=<ProfileId>
+    Returns package payments (with subscription_id for the invoice) and all
+    transactions (paid / pending / failed).
+    """
+
+    def get(self, request):
+        return self._handle(request.query_params.get('profile_id'))
+
+    def post(self, request):
+        return self._handle(request.data.get('profile_id'))
+
+    def _handle(self, profile_id):
+        from accounts.models import (
+            PlanSubscription as AccPlanSubscription,
+            PaymentTransaction as AccPaymentTransaction,
+            PlanDetails as AccPlanDetails,
+            Addonpackages as AccAddonpackages,
+        )
+
+        if not profile_id:
+            return Response({"status": "error", "message": "profile_id is required"},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        subscriptions = list(
+            AccPlanSubscription.objects.filter(profile_id=profile_id).order_by('-payment_date', '-id')
+        )
+        transactions = list(
+            AccPaymentTransaction.objects.filter(profile_id=profile_id).order_by('-created_at', '-id')
+        )
+
+        plan_ids = {s.plan_id for s in subscriptions if s.plan_id} | {t.plan_id for t in transactions if t.plan_id}
+        plan_names = dict(AccPlanDetails.objects.filter(id__in=plan_ids).values_list('id', 'plan_name'))
+
+        def addon_ids(csv):
+            return [int(x) for x in (csv or '').split(',') if x.strip().isdigit()]
+
+        all_addon_ids = set()
+        for row in list(subscriptions) + list(transactions):
+            all_addon_ids.update(addon_ids(row.addon_package))
+        addon_names = dict(AccAddonpackages.objects.filter(package_id__in=all_addon_ids).values_list('package_id', 'name'))
+
+        def payment_for(plan_id, addon_csv, fallback=None):
+            parts = []
+            if plan_id and plan_names.get(plan_id):
+                parts.append(plan_names[plan_id])
+            addons = [addon_names[i] for i in addon_ids(addon_csv) if i in addon_names]
+            if addons:
+                parts.append(", ".join(addons))
+            return " + ".join(parts) or (fallback or "")
+
+        sub_by_trans = {s.trans_id: s.id for s in subscriptions if s.trans_id}
+
+        payments = [{
+            "subscription_id": s.id,
+            "payment_for": payment_for(s.plan_id, s.addon_package, s.payment_for),
+            "payment_mode": s.payment_mode,
+            "paid_amount": _pay_num(s.paid_amount),
+            "discount": _pay_num(s.discount),
+            "payment_date": _pay_iso(s.payment_date),
+            "reference_id": s.gpay_no or s.payment_id or None,
+            "validity_startdate": _pay_iso(s.validity_startdate),
+            "validity_enddate": _pay_iso(s.validity_enddate),
+            "invoice_available": True,
+        } for s in subscriptions]
+
+        status_labels = {'1': 'Pending', '2': 'Paid', '3': 'Failed'}
+        txn_rows = []
+        for t in transactions:
+            sub_id = sub_by_trans.get(t.id)
+            txn_rows.append({
+                "transaction_id": t.id,
+                "order_id": t.order_id,
+                "payment_id": t.payment_id,
+                "payment_for": payment_for(t.plan_id, t.addon_package, t.description),
+                "payment_type": t.payment_type,
+                "amount": _pay_num(t.amount),
+                "discount": _pay_num(t.discount_amont),
+                "status": t.status,
+                "status_label": status_labels.get(str(t.status), str(t.status)),
+                "created_at": _pay_iso(t.created_at),
+                "reference_id": t.payment_refno or None,
+                "subscription_id": sub_id,
+                "invoice_available": bool(sub_id),
+            })
+
+        return Response({
+            "status": "success",
+            "profile_id": profile_id,
+            "payments": payments,
+            "transactions": txn_rows,
+        }, status=status.HTTP_200_OK)
+
+
+class UserInvoiceDownloadView(APIView):
+    """
+    User side: download the invoice PDF of ONE payment that belongs to the profile.
+    GET  profile_id=<ProfileId>&subscription_id=<id>
+    """
+
+    def get(self, request):
+        from accounts.models import PlanSubscription as AccPlanSubscription
+
+        profile_id = request.query_params.get('profile_id')
+        subscription_id = request.query_params.get('subscription_id')
+        if not profile_id or not subscription_id:
+            return Response({"status": "error", "message": "profile_id and subscription_id are required"},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        owns = AccPlanSubscription.objects.filter(id=subscription_id, profile_id=profile_id).exists() \
+            if str(subscription_id).isdigit() else False
+        if not owns:
+            return Response({"status": "error", "message": "Invoice not found"},
+                            status=status.HTTP_404_NOT_FOUND)
+
+        # Same invoice generator the admin side uses
+        from accounts.views import GenerateInvoicePDF
+
+        class _InvoiceRequest:
+            query_params = {'subscription_id': str(subscription_id)}
+
+        resp = GenerateInvoicePDF().get(_InvoiceRequest())
+        if resp.status_code == 200 and str(resp.get('Content-Type', '')).startswith('application/pdf'):
+            resp['Content-Disposition'] = f'attachment; filename="invoice_{subscription_id}.pdf"'
+        return resp
+# =================== END USER PAYMENT HISTORY & INVOICE DOWNLOAD ===================

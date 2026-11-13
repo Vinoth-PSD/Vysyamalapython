@@ -5570,6 +5570,8 @@ class AssignLog(models.Model):
     )
 
     assigned_date = models.DateTimeField(null=True, blank=True)
+    assigning_date = models.DateField(null=True, blank=True)
+    next_call_date = models.DateField(null=True, blank=True)
     assigned_to = models.IntegerField(null=True)
     assigned_by = models.IntegerField(null=True)
     notes = models.TextField(null=True)
@@ -5811,6 +5813,8 @@ class AssignLog_New(models.Model):
     )
 
     assigned_date = models.DateTimeField(null=True, blank=True)
+    assigning_date = models.DateField(null=True, blank=True)
+    next_call_date = models.DateField(null=True, blank=True)
     assigned_to = models.IntegerField(null=True)
     assigned_by = models.IntegerField(null=True)
     notes = models.TextField(null=True)
@@ -5934,3 +5938,66 @@ class VysyamalaGothra(models.Model):
  
     def __str__(self):
         return self.gothram
+
+class ThirdPartySubscription(models.Model):
+    """Third-party API / service subscriptions (SendGrid, Azure ...) tracked for expiry reminders."""
+    id = models.AutoField(primary_key=True)
+    api_name = models.CharField(max_length=100)
+    api_url = models.CharField(max_length=255, null=True, blank=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    recharge_date = models.DateField(null=True, blank=True)
+    expiry_date = models.DateField()
+    notify_before_days = models.IntegerField(default=7)
+    is_active = models.IntegerField(default=1)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = False
+        db_table = 'third_party_subscriptions'
+        ordering = ['expiry_date']
+
+    def __str__(self):
+        return self.api_name
+
+
+class Campaign(models.Model):
+    """Push notification campaign (admin side)."""
+    id = models.AutoField(primary_key=True)
+    campaign_name = models.CharField(max_length=200)
+    title = models.CharField(max_length=200)
+    campaign_type = models.CharField(max_length=50, null=True, blank=True)
+    channel = models.CharField(max_length=20, default='push')
+    message = models.TextField()
+    filters = models.TextField(null=True, blank=True)          # JSON of audience filters
+    send_mode = models.CharField(max_length=10, default='now')  # now / later / draft
+    scheduled_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=20, default='draft')   # draft/scheduled/sending/sent/failed/cancelled
+    total_audience = models.IntegerField(default=0)
+    sent_count = models.IntegerField(default=0)
+    failed_count = models.IntegerField(default=0)
+    note = models.CharField(max_length=255, null=True, blank=True)
+    created_by = models.CharField(max_length=50, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    sent_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = 'campaigns'
+
+
+class CampaignLog(models.Model):
+    """One row per user a campaign was sent to."""
+    id = models.AutoField(primary_key=True)
+    campaign_id = models.IntegerField()
+    profile_id = models.CharField(max_length=50)
+    push_token = models.CharField(max_length=255, null=True, blank=True)
+    status = models.CharField(max_length=20)                    # sent / failed
+    error = models.CharField(max_length=500, null=True, blank=True)
+    ticket_id = models.CharField(max_length=100, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = 'campaign_logs'

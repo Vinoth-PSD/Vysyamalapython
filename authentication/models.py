@@ -164,6 +164,8 @@ class Registration1(models.Model):
     Owner_id = models.CharField(max_length=50, blank=True, null=True)
     Status = models.IntegerField(null=True, blank=True) 
     is_mobile_login = models.BooleanField(default=False)
+    last_seen = models.DateTimeField(null=True, blank=True)
+    
   
 
 

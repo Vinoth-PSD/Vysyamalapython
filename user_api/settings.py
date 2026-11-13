@@ -532,6 +532,12 @@ TEMPLATES = [
 ]
 
 
+EXPO_ACCESS_TOKEN = "gw-MRFdWjMdd4K61MjFpMH2dNSi5rHBpw8avk7Sr"
+
+GOOGLE_OAUTH_CLIENT_IDS = [
+    "100571802524-v5kb1ijmn0hvuv4te8occhhop2pcqak2.apps.googleusercontent.com",
+]
+
 
 # REST_FRAMEWORK = {
 #     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
