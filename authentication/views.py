@@ -13086,6 +13086,7 @@ class FeaturedProfile(APIView):
                     ON pf.profile_id = l1.ProfileId
                 WHERE LOWER(l1.Gender) = LOWER(%s)
                 AND l1.Status = 1
+                AND (l1.Plan_id IS NULL OR l1.Plan_id <> 16)
                 # AND CURDATE() BETWEEN pf.membership_fromdate AND pf.membership_todate
                 AND DATE(NOW()) BETWEEN DATE(pf.membership_fromdate) AND DATE(pf.membership_todate)
                 AND CURDATE() BETWEEN pf.boosted_date AND pf.boosted_enddate
@@ -24044,6 +24045,7 @@ class RandomGroomProfiles(APIView):
                 FROM logindetails l1
                 WHERE LOWER(l1.Gender) = 'male'
                   AND l1.status = 1
+                  AND (l1.Plan_id IS NULL OR l1.Plan_id NOT IN (2, 3, 15, 16, 17))
                 ORDER BY RAND()
                 LIMIT 25
             """
@@ -24123,6 +24125,7 @@ class RandomBrideProfiles(APIView):
                 FROM logindetails l1
                 WHERE LOWER(l1.Gender) = 'female'
                   AND l1.status = 1
+                  AND (l1.Plan_id IS NULL OR l1.Plan_id NOT IN (2, 3, 15, 16, 17))
                 ORDER BY RAND()
                 LIMIT 25
             """
