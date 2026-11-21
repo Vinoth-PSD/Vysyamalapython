@@ -241,8 +241,8 @@ DATABASES = {
 # RAZORPAY_KEY_ID = "rzp_live_uQLFO2SH0yNGCh"
 # RAZORPAY_KEY_SECRET = "Nefg8B37WaHfPyjwMYt8xz90K"
 
-RAZORPAY_KEY_ID = "rzp_live_HYCeDsho3jhHRt"
-RAZORPAY_KEY_SECRET = "115FgMLvHHVQHlnjtT38zhzk"
+RAZORPAY_KEY_ID = "rzp_live_U2n9L8emzLVlLf"
+RAZORPAY_KEY_SECRET = "vXeFchkLz3PNZNihlTcJXKtP"
  
 
 # Password validation
