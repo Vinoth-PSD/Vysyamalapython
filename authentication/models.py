@@ -2738,3 +2738,20 @@ class HideProfile(models.Model):
 
     def __str__(self):
         return f"{self.profile_id} - {self.reason}"
+
+
+
+class GoogleIdentity(models.Model):
+    id = models.AutoField(primary_key=True)
+    profile_id = models.CharField(max_length=50)
+    google_sub = models.CharField(max_length=255)
+    google_email = models.CharField(max_length=255)
+    linked_at = models.DateTimeField()
+    last_login_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        managed = False
+        db_table = 'google_identity'
+
+    def __str__(self):
+        return self.profile_id
