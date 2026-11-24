@@ -12708,6 +12708,12 @@ def process_transaction(request):
             transaction.owner_id = admin_user
             transaction.save()
             subscription = plan_sub
+            try:
+                from accounts.membership_utils import apply_membership_after_payment
+                apply_membership_after_payment(transaction)
+            except Exception:
+                import logging
+                logging.exception("Membership update failed for transaction %s", transaction.id)
             message = "Transaction accepted and subscription created successfully"
         else:
             subscription = existing_plan
