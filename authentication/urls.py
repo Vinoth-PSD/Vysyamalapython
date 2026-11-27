@@ -272,6 +272,7 @@ urlpatterns = [
     path('marriages-celebrated-count/', views.MarriagesCelebratedCount.as_view(), name='marriages-celebrated-count'),
     path('Google_login/', views.Google_login.as_view(), name='Google_login'),
     path('Google_signup/', views.Google_signup.as_view(), name='Google_signup'),
+    path("subscription-expiry-status/", views.UserSubscriptionExpiryView.as_view(), name="subscription-expiry-status"),
 
 
     

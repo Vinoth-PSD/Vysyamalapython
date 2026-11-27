@@ -15,6 +15,43 @@ def add_one_year(dt):
         return dt.replace(year=dt.year + 1, day=28)
 
 
+# ---------------- Subscription expiry reminders (in-app + push) ----------------
+EXPIRY_NOTIFICATION_TYPE = "subscription_expiry"
+EXPIRY_NOTIFY_DAYS_BEFORE = 7
+# plans that are not paid memberships (free / prospect / offer ...) never get expiry reminders
+NON_MEMBERSHIP_PLAN_IDS = ["", "0", "4", "6", "7", "8", "9"]
+
+
+def expiry_days_left(enddate, now=None):
+    """Calendar days from today (local date) to the expiry date. Negative = already expired."""
+    now = now or timezone.now()
+    return (timezone.localtime(enddate).date() - timezone.localtime(now).date()).days
+
+
+def subscription_expiry_message(days_left):
+    """Text shown in the app and in the push. Returns (title, message)."""
+    if days_left > 1:
+        return "Subscription expiring soon", f"Your subscription will expire in {days_left} days."
+    if days_left == 1:
+        return "Subscription expiring soon", "Your subscription will expire tomorrow."
+    if days_left == 0:
+        return "Subscription expiring soon", "Your subscription expires today."
+    if days_left == -1:
+        return "Subscription expired", "Your subscription has expired."
+    return "Subscription expired", f"Your subscription expired {-days_left} days ago."
+
+
+def clear_expiry_notifications(profile_id):
+    """Hide the old expiry reminders of a profile (called when the membership is renewed)."""
+    from django.db import connection
+    with connection.cursor() as cur:
+        cur.execute(
+            "UPDATE profile_notifications SET is_clear = 1 "
+            "WHERE profile_id = %s AND notification_type = %s AND is_clear = 0",
+            [str(profile_id), EXPIRY_NOTIFICATION_TYPE],
+        )
+
+
 def apply_membership_after_payment(txn):
     """
     Call when a PaymentTransaction has just become successful (status 2).
@@ -62,6 +99,12 @@ def apply_membership_after_payment(txn):
             sub.validity_startdate = start
             sub.validity_enddate = end
             sub.save(update_fields=["validity_startdate", "validity_enddate"])
+
+    # renewed -> old expiry reminders must stop
+    try:
+        clear_expiry_notifications(txn.profile_id)
+    except Exception:
+        logger.exception("Expiry reminders not cleared for %s", txn.profile_id)
 
     # plan limits / features of the new plan (same copy that Save_plan_package does)
     try:

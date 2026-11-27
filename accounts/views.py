@@ -16676,6 +16676,11 @@ class NewRegistrationsDashboard(APIView):
         approved = sum(1 for x in base if safe_int(x.get("status")) == 1)
         unapproved = total - approved
 
+        # Unapproved breakdown (all non-approved profiles, status != 1)
+        unapproved_pending = sum(1 for x in base if safe_int(x.get("status")) == 0)
+        unapproved_deleted = deleted_count  # status == 4
+        unapproved_others = unapproved - unapproved_pending - unapproved_deleted
+
         non_login = sum(1 for x in base if not x.get("Last_login_date"))
 
         premium = 0
@@ -16800,7 +16805,7 @@ class NewRegistrationsDashboard(APIView):
                         online_approved_tn += 1
                     else:
                         online_approved_kat += 1
-                else:
+                elif status == 0:  # Newly Registered only (deleted excluded)
                     online_unapproved += 1
                     if state == TN:
                         online_unapproved_tn += 1
@@ -16815,7 +16820,7 @@ class NewRegistrationsDashboard(APIView):
                         admin_approved_tn += 1
                     else:
                         admin_approved_kat += 1
-                else:
+                elif status == 0:  # Newly Registered only (deleted excluded)
                     admin_unapproved += 1
                     if state == TN:
                         admin_unapproved_tn += 1
@@ -16867,6 +16872,11 @@ class NewRegistrationsDashboard(APIView):
             "total_registration": total,
             "approved": approved,
             "unapproved": unapproved,
+            "unapproved_breakdown": {
+                "unapproved": unapproved_pending,
+                "deleted": unapproved_deleted,
+                "others": unapproved_others,
+            },
             "non_logged_in": non_login,
             "premium": premium,
             "deleted": deleted_count,

@@ -24893,3 +24893,48 @@ class UserInvoiceDownloadView(APIView):
             resp['Content-Disposition'] = f'attachment; filename="invoice_{subscription_id}.pdf"'
         return resp
 # =================== END USER PAYMENT HISTORY & INVOICE DOWNLOAD ===================
+
+
+# =================== USER SUBSCRIPTION EXPIRY STATUS ===================
+class UserSubscriptionExpiryView(APIView):
+    """
+    GET/POST profile_id -> subscription expiry status for the app (banner / popup).
+    The daily command writes the in-app notification and sends the push.
+    """
+
+    def get(self, request):
+        return self._handle(request.query_params.get('profile_id'))
+
+    def post(self, request):
+        return self._handle(request.data.get('profile_id'))
+
+    def _handle(self, profile_id):
+        from accounts.membership_utils import (EXPIRY_NOTIFY_DAYS_BEFORE, NON_MEMBERSHIP_PLAN_IDS,
+                                               expiry_days_left, subscription_expiry_message)
+        if not profile_id:
+            return Response({"status": "error", "message": "profile_id is required"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        user = models.Registration1.objects.filter(ProfileId=profile_id).first()
+        if not user:
+            return Response({"status": "error", "message": "Profile not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        plan_id = str(user.Plan_id or "").strip()
+        if not user.membership_enddate or plan_id in NON_MEMBERSHIP_PLAN_IDS:
+            return Response({"status": "success", "has_subscription": False, "show_notification": False})
+
+        days_left = expiry_days_left(user.membership_enddate)
+        plan = models.PlanDetails.objects.filter(id=plan_id).first() if plan_id.isdigit() else None
+        state = "expired" if days_left < 0 else ("expiring" if days_left <= EXPIRY_NOTIFY_DAYS_BEFORE else "active")
+        title, message = subscription_expiry_message(days_left)
+        return Response({
+            "status": "success",
+            "has_subscription": True,
+            "plan_name": plan.plan_name if plan else None,
+            "expiry_date": timezone.localtime(user.membership_enddate).date().isoformat(),
+            "days_left": days_left,
+            "subscription_status": state,
+            "show_notification": state != "active",
+            "title": title if state != "active" else None,
+            "message": message if state != "active" else None,
+        })
+# =================== END USER SUBSCRIPTION EXPIRY STATUS ===================
