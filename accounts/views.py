@@ -17734,6 +17734,8 @@ class MarriageDashboard(APIView):
         order_by = safe_str(request.GET.get("order_by", "asc")).lower()
         state_filter = safe_str(request.GET.get("stateFilter", "")).lower()
         marriage_status_filter = safe_str(request.GET.get("marriageStatusFilter", "")).lower()
+        # Optional: sort_deleted=desc|asc sorts the list by Deleted Date. Not sent = nothing changes.
+        sort_deleted = safe_str(request.GET.get("sort_deleted", "")).lower()
 
         today = date.today()
         yesterday = today - timedelta(days=1)
@@ -17813,6 +17815,13 @@ class MarriageDashboard(APIView):
 
         enrich_dashboard_rows(filtered)
 
+        if sort_deleted in ("asc", "desc"):
+            dated = [r for r in filtered if r.get("dh_date_time")]
+            undated = [r for r in filtered if not r.get("dh_date_time")]
+            dated.sort(key=lambda r: (r["dh_date_time"], str(r.get("ProfileId") or "")),
+                       reverse=(sort_deleted == "desc"))
+            filtered = dated + undated
+
         if export_type in ["csv", "excel"]:
 
             export_rows = []
@@ -17873,6 +17882,7 @@ class MarriageDashboard(APIView):
         pre_settle_vys = pre_settle_oth = pre_both = pre_single =0
         fop_settle_vys = fop_settle_oth = fop_both = fop_single =0
         nm_date = ne_date = nm_photo = ne_photo = 0
+        mp_received = 0
         wish_card_accept = wish_card_rejected = instagram_accept = 0
         upcoming_marriage = current_month_marriage =0
         assigned_to=0
@@ -17908,7 +17918,7 @@ class MarriageDashboard(APIView):
             else:
                 ne_photo +=1
             if marriage_photo:
-                pass
+                mp_received += 1
             else:
                 nm_photo +=1
                             
@@ -17997,6 +18007,7 @@ class MarriageDashboard(APIView):
                 "no_marriage_date": nm_date,
                 "no_engagement_date": ne_date,
                 "no_marriage_photo": nm_photo,
+                "marriage_photo_received": mp_received,
                 "no_engagement_photo": ne_photo,
                 "wish_card_accepted": wish_card_accept,
                 "wish_card_rejected": wish_card_rejected,
