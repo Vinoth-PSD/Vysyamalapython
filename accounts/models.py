@@ -5333,6 +5333,22 @@ class AdminPrintLogs(models.Model):
     class Meta:
         managed = False  
         db_table = 'admin_sentprofiles'
+
+
+class AdminIntimationLogs(models.Model):
+    """Intimation lists sent for a member. Kept apart from admin_sentprofiles,
+    so an Intimation never moves a profile to the Sent tab."""
+    id = models.AutoField(primary_key=True)
+    profile_id = models.CharField(max_length=255)
+    sentprofile_id = models.CharField(max_length=50)
+    action_type = models.CharField(max_length=20)
+    sent_date = models.DateTimeField()
+    status = models.CharField(max_length=20, default='1')
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField()
+    class Meta:
+        managed = False
+        db_table = 'admin_intimation_logs'
         
 class DataHistory(models.Model):
     id = models.AutoField(primary_key=True)
@@ -5945,10 +5961,15 @@ class ThirdPartySubscription(models.Model):
     api_name = models.CharField(max_length=100)
     api_url = models.CharField(max_length=255, null=True, blank=True)
     amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
-    recharge_date = models.DateField(null=True, blank=True)
-    expiry_date = models.DateField()
+    recharge_date = models.DateField(null=True, blank=True)   # = "Last Renewal Date"
+    expiry_date = models.DateField()                          # = next renewal date (calculated for calendar / duration)
     notify_before_days = models.IntegerField(default=7)
     is_active = models.IntegerField(default=1)
+    category = models.CharField(max_length=100, null=True, blank=True)
+    description = models.TextField(null=True, blank=True)
+    renewal_type = models.CharField(max_length=20, default='fixed')   # fixed | calendar | duration
+    repeat_every = models.IntegerField(null=True, blank=True)
+    repeat_unit = models.CharField(max_length=10, null=True, blank=True)  # month|year (calendar), day|week (duration)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

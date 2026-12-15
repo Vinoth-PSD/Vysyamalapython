@@ -64,7 +64,7 @@ from .serializers import InvoiceSerializer
 from .serializers import LoginLogSerializer,Renewalprofiledata,PaymentTransactionSerializer
 from django.db.models.functions import Cast
 from django.db.models import DateTimeField
-from .models import Invoice,AdminPrintLogs
+from .models import Invoice,AdminPrintLogs,AdminIntimationLogs
 import tempfile
 from xhtml2pdf import pisa
 from io import BytesIO,StringIO
@@ -11532,21 +11532,21 @@ def build_intimation_response(request, profile_ids_list, profile_to, action, use
     # ── Logs (same pattern as the other Matching Profile formats) ──────────
     for row in profiles:
         try:
-            existing_logs = AdminPrintLogs.objects.filter(
+            # Saved in its own table (admin_intimation_logs), NOT in admin_sentprofiles,
+            # so the profile does not move to the Sent tab.
+            existing_logs = AdminIntimationLogs.objects.filter(
                 profile_id=profile_to,
                 sentprofile_id=row["user_id"],
                 action_type=action,
-                format_type=INTIMATION_FORMAT_KEY,
                 status=1
             )
             if existing_logs.exists():
                 existing_logs.update(updated_at=timezone.now())
             else:
-                AdminPrintLogs.objects.create(
+                AdminIntimationLogs.objects.create(
                     profile_id=profile_to,
                     sentprofile_id=row["user_id"],
                     action_type=action,
-                    format_type=INTIMATION_FORMAT_KEY,
                     sent_date=timezone.now(),
                     updated_at=timezone.now(),
                     status=1
@@ -11583,6 +11583,267 @@ def build_intimation_response(request, profile_ids_list, profile_to, action, use
     response = HttpResponse(pdf_bytes, content_type='application/pdf')
     response['Content-Disposition'] = f'inline; filename="Intimation_{profile_to}.pdf"'
     return response
+
+
+def _group_intimation_logs(logs):
+    """logs: rows newest first. One entry per (member, profile) with its latest date,
+    the actions used and how many times it was sent."""
+    grouped = {}
+    for lg in logs:
+        key = (lg.profile_id, lg.sentprofile_id)
+        g = grouped.get(key)
+        if g is None:
+            g = {"member_id": lg.profile_id, "user_id": lg.sentprofile_id,
+                 "last_sent": lg.updated_at or lg.sent_date,
+                 "first_sent": lg.sent_date, "actions": [], "sent_count": 0}
+            grouped[key] = g
+        if lg.action_type and lg.action_type not in g["actions"]:
+            g["actions"].append(lg.action_type)
+        g["sent_count"] += 1
+        if lg.sent_date and (g["first_sent"] is None or lg.sent_date < g["first_sent"]):
+            g["first_sent"] = lg.sent_date
+    return list(grouped.values())
+
+
+def _intimation_age(dob):
+    try:
+        if isinstance(dob, str):
+            dob = datetime.strptime(dob[:10], "%Y-%m-%d").date()
+        return calculate_age(dob) if dob else "N/A"
+    except Exception:
+        return "N/A"
+
+
+def _intimation_full_rows(page_items):
+    """
+    All Matching-Profile columns for the rows of the Intimation list.
+    Uses a few bulk queries (not 8 queries per row) and the same rules as
+    Get_prof_list_match, so both lists show the same values.
+    Returns { (member_id, profile_id): {...columns...} }
+    """
+    member_ids = {i["member_id"] for i in page_items}
+    sent_ids = {i["user_id"] for i in page_items}
+    all_ids = list(member_ids | sent_ids)
+
+    regs = {r["ProfileId"]: r for r in models.Registration1.objects.filter(ProfileId__in=all_ids).values(
+        "ProfileId", "Profile_name", "Profile_dob", "Gender", "Plan_id",
+        "Profile_state", "Profile_city", "DateOfJoin", "Status")}
+    edus = {e["profile_id"]: e for e in models.ProfileEduDetails.objects.filter(profile_id__in=list(sent_ids)).values(
+        "profile_id", "degree", "other_degree", "profession", "anual_income", "actual_income",
+        "work_city", "work_state", "work_country", "company_name", "designation",
+        "business_name", "nature_of_business")}
+    fams = {f["profile_id"]: f for f in models.ProfileFamilyDetails.objects.filter(profile_id__in=list(sent_ids)).values(
+        "profile_id", "family_status", "father_occupation", "suya_gothram")}
+    horos = {h["profile_id"]: h for h in models.ProfileHoroscope.objects.filter(profile_id__in=all_ids).values(
+        "profile_id", "birthstar_name", "birth_rasi_name", "calc_chevvai_dhosham", "calc_raguketu_dhosham")}
+
+    # master tables (small)
+    plans = {p.id: p.plan_name for p in PlanDetails.objects.all()}
+    family_statuses = {f.id: f.status for f in FamilyStatus.objects.all()}
+    professions = {p.row_id: p.profession for p in Profession.objects.all()}
+    states = {s.id: s.name for s in State.objects.all()}
+    countries = {c["id"]: c["name"] for c in Country.objects.values("id", "name")}
+    incomes = {i.id: i.income for i in AnnualIncome.objects.all()}
+    stars = {b.id: b.star for b in BirthStar.objects.all()}
+
+    degree_ids = set()
+    for e in edus.values():
+        for x in str(e.get("degree") or "").split(","):
+            if x.strip().isdigit():
+                degree_ids.add(int(x))
+    degree_map = {d.id: d.degeree_name for d in models.MasterhighestEducation.objects.filter(id__in=degree_ids)}
+
+    def degree_text(ids, other):
+        if not ids:
+            return other or "N/A"
+        names = [degree_map[int(x)] for x in str(ids).split(",")
+                 if x.strip().isdigit() and int(x) != 86 and int(x) in degree_map]
+        names = [strip_degree_expansion(n) for n in names]
+        if other:
+            names.append(other)
+        return ", ".join(names) if names else "N/A"
+
+    def work_place(city, state_id, country_id):
+        parts = []
+        if city and city not in ("0", "N/A", "~"):
+            parts.append(city)
+        if state_id:
+            name = states.get(int(state_id)) if str(state_id).isdigit() else state_id
+            if name:
+                parts.append(name)
+        elif country_id:
+            name = countries.get(int(country_id)) if str(country_id).isdigit() else country_id
+            if name:
+                parts.append(name)
+        return ", ".join(parts) if parts else "N/A"
+
+    def clean(v):
+        return v if v not in (None, "", "0", "N/A", "~") else "N/A"
+
+    def lookup(mapping, key):
+        return mapping.get(int(key), "N/A") if str(key).strip().isdigit() else "N/A"
+
+    # matching score map (same cache the Matching Profile page uses)
+    try:
+        preload_matching_scores()
+        score_map = cache.get("matching_score_map", {}) or {}
+    except Exception:
+        score_map = {}
+
+    # action score + action log: one call per member
+    by_member = {}
+    for i in page_items:
+        by_member.setdefault(i["member_id"], []).append(i["user_id"])
+    scorer = Get_prof_list_match()
+    action_scores, action_logs = {}, {}
+    for m, ids in by_member.items():
+        try:
+            action_scores[m] = scorer.get_action_scores_bulk(m, ids)
+        except Exception:
+            action_scores[m] = {}
+        try:
+            action_logs[m] = get_bulk_action_logs(m, ids)
+        except Exception:
+            action_logs[m] = {}
+
+    out = {}
+    for i in page_items:
+        member, uid = i["member_id"], i["user_id"]
+        reg = regs.get(uid)
+        if not reg:
+            continue
+        edu = edus.get(uid, {})
+        fam = fams.get(uid, {})
+        horo = horos.get(uid, {})
+
+        # matching score
+        mh = horos.get(member, {})
+        mgender = str((regs.get(member) or {}).get("Gender") or "").lower()
+        key = (str(mh.get("birthstar_name")), str(mh.get("birth_rasi_name")),
+               str(horo.get("birthstar_name")), str(horo.get("birth_rasi_name")), mgender)
+        match_count = score_map.get(key, 0)
+        matching_score = 100 if match_count == 15 else match_count * 10
+
+        actual = edu.get("actual_income")
+        income = actual if actual not in (None, "", "0", "None") else lookup(incomes, edu.get("anual_income"))
+
+        degree_txt = degree_text(edu.get("degree"), edu.get("other_degree"))
+        father_occ = clean(fam.get("father_occupation"))
+        age = _intimation_age(reg.get("Profile_dob"))
+        star = lookup(stars, horo.get("birthstar_name"))
+
+        out[(member, uid)] = {
+            # basic (same keys as before)
+            "user_id": uid,
+            "name": reg.get("Profile_name") or "N/A",
+            "star": star,
+            "age": age,
+            "education": degree_txt,
+            "income": income,
+            "father_occupation": father_occ,
+            # Matching Profile columns
+            "profile_id": uid,
+            "work_place": work_place(edu.get("work_city"), edu.get("work_state"), edu.get("work_country")),
+            "mode": lookup(plans, reg.get("Plan_id")),
+            "profile_name": reg.get("Profile_name") or "N/A",
+            "profile_age": age,
+            "degree": degree_txt,
+            "profession": lookup(professions, edu.get("profession")),
+            "company_name": get_company_or_business_new(edu.get("company_name"), edu.get("business_name")),
+            "designation": get_designation_or_nature_new(edu.get("designation"), edu.get("nature_of_business")),
+            "anual_income": income,
+            "state": lookup(states, reg.get("Profile_state")),
+            "city": clean(reg.get("Profile_city")),
+            "family_status": lookup(family_statuses, fam.get("family_status")),
+            "suya_gothram": clean(fam.get("suya_gothram")),
+            "chevvai": get_dhosham_new(horo.get("calc_chevvai_dhosham")),
+            "raguketu": get_dhosham_new(horo.get("calc_raguketu_dhosham")),
+            "dateofjoin": reg.get("DateOfJoin") or None,
+            "profile_status": reg.get("Status"),
+            "matching_score": matching_score,
+            "action_score": (action_scores.get(member) or {}).get(uid, {"score": 0, "actions": []}),
+            "action_log": (action_logs.get(member) or {}).get(uid, "No logs"),
+        }
+    return out
+
+
+class IntimationListView(APIView):
+    """
+    Separate "Intimation List" page.
+    GET /intimation-list/?profile_id=VF123            -> profiles sent as Intimation to that member
+    Optional: search, action_type (all|print|whatsapp|email), from_date, to_date (YYYY-MM-DD),
+              page (default 1), page_size (default 50, max 200).
+    Without profile_id it lists the intimations of all members.
+    """
+
+    def get(self, request):
+        member_id = (request.GET.get("profile_id") or "").strip()
+        search = (request.GET.get("search") or "").strip()
+        action_type = (request.GET.get("action_type") or "all").strip().lower()
+        from_date = (request.GET.get("from_date") or "").strip()
+        to_date = (request.GET.get("to_date") or "").strip()
+        try:
+            page = max(int(request.GET.get("page", 1)), 1)
+            page_size = min(max(int(request.GET.get("page_size", 50)), 1), 200)
+        except ValueError:
+            page, page_size = 1, 50
+
+        qs = AdminIntimationLogs.objects.filter(status=1)
+        if member_id:
+            qs = qs.filter(profile_id=member_id)
+        if action_type != "all":
+            qs = qs.filter(action_type=action_type)
+        try:
+            if from_date:
+                qs = qs.filter(sent_date__gte=aware_date(from_date))
+            if to_date:
+                qs = qs.filter(sent_date__lt=aware_date(to_date, end=True))
+        except ValueError:
+            return Response({"status": False, "message": "from_date / to_date must be YYYY-MM-DD"}, status=400)
+
+        items = _group_intimation_logs(qs.order_by("-updated_at", "-id"))
+
+        if search:
+            ids = list({i["user_id"] for i in items})
+            matched = set()
+            for n in range(0, len(ids), 1000):
+                matched.update(
+                    models.Registration1.objects.filter(ProfileId__in=ids[n:n + 1000])
+                    .filter(Q(ProfileId__icontains=search) | Q(Profile_name__icontains=search))
+                    .values_list("ProfileId", flat=True)
+                )
+            items = [i for i in items if i["user_id"] in matched]
+
+        items.sort(key=lambda i: i["last_sent"] or timezone.now(), reverse=True)
+        total = len(items)
+        start = (page - 1) * page_size
+        page_items = items[start:start + page_size]
+
+        member_names = dict(
+            models.Registration1.objects.filter(ProfileId__in={i["member_id"] for i in page_items})
+            .values_list("ProfileId", "Profile_name")
+        )
+        full_rows = _intimation_full_rows(page_items)
+        results = []
+        for i in page_items:
+            row = full_rows.get((i["member_id"], i["user_id"])) or {"user_id": i["user_id"], "profile_id": i["user_id"]}
+            row.update({
+                "member_id": i["member_id"],
+                "member_name": member_names.get(i["member_id"]),
+                "last_sent_date": timezone.localtime(i["last_sent"]).strftime("%Y-%m-%d %H:%M:%S") if i["last_sent"] else None,
+                "first_sent_date": timezone.localtime(i["first_sent"]).strftime("%Y-%m-%d") if i["first_sent"] else None,
+                "actions": i["actions"],
+                "sent_count": i["sent_count"],
+            })
+            results.append(row)
+
+        return Response({
+            "status": True,
+            "count": total,
+            "page": page,
+            "page_size": page_size,
+            "results": results,
+        })
 
 
 # Admin-home print formats made available in the Matching Profile page.
@@ -23823,16 +24084,62 @@ class ExpiredMembersReportV2(APIView):
         })
 
 # =================== THIRD-PARTY SUBSCRIPTION EXPIRY REMINDERS ===================
+# Three renewal types:
+#   fixed    -> expiry_date is entered by the user (original behaviour, unchanged)
+#   calendar -> next renewal = last renewal date + N month(s)/year(s), same calendar day
+#   duration -> next renewal = last renewal date + N day(s)/week(s)
+# For calendar / duration the expiry_date is calculated and stored, so the reminder logic
+# (days_left <= notify_before_days) is the same for all three types.
+SUB_RENEWAL_TYPES = ("fixed", "calendar", "duration")
+SUB_UNITS_BY_TYPE = {"calendar": ("month", "year"), "duration": ("day", "week")}
+
+
+def _clean_repeat(renewal_type, repeat_every, repeat_unit):
+    """Validate repeat_every / repeat_unit for the renewal type. Returns (int|None, str|None)."""
+    if renewal_type == "fixed":
+        return None, None
+    unit = str(repeat_unit or "").strip().lower().replace("(s)", "")
+    if unit.endswith("s"):
+        unit = unit[:-1]                      # "Months" -> "month"
+    allowed = SUB_UNITS_BY_TYPE[renewal_type]
+    if unit not in allowed:
+        raise ValueError("repeat_unit for %s must be one of: %s" % (renewal_type, ", ".join(allowed)))
+    try:
+        every = int(repeat_every)
+    except (TypeError, ValueError):
+        raise ValueError("repeat_every must be a whole number")
+    if every < 1:
+        raise ValueError("repeat_every must be 1 or more")
+    return every, unit
+
+
+def _compute_next_renewal(renewal_type, last_renewal, repeat_every, repeat_unit, expiry_date):
+    """The date the subscription must be renewed by."""
+    if renewal_type not in SUB_RENEWAL_TYPES:
+        raise ValueError("renewal_type must be fixed, calendar or duration")
+    if renewal_type == "fixed":
+        if not expiry_date:
+            raise ValueError("expiry_date is required for a fixed date subscription")
+        return expiry_date
+    if not last_renewal:
+        raise ValueError("last_renewal_date is required for a %s subscription" % renewal_type)
+    from dateutil.relativedelta import relativedelta
+    step = {"day": "days", "week": "weeks", "month": "months", "year": "years"}[repeat_unit]
+    return last_renewal + relativedelta(**{step: repeat_every})
+
+
 def _subscription_info(sub, today):
     """Days left + popup message for one subscription."""
+    from datetime import timedelta as _td
     days_left = (sub.expiry_date - today).days
     name = sub.api_name
     expiry_txt = sub.expiry_date.strftime("%d-%m-%Y")
+    notify = sub.notify_before_days or 7
     if days_left < 0:
         state, message = "expired", f"{name} subscription expired on {expiry_txt}. Please renew."
     elif days_left == 0:
         state, message = "expiring", f"{name} subscription expires today ({expiry_txt}). Please renew."
-    elif days_left <= (sub.notify_before_days or 7):
+    elif days_left <= notify:
         unit = "day" if days_left == 1 else "days"
         state, message = "expiring", f"{name} subscription expires in {days_left} {unit}. Please renew."
     else:
@@ -23849,6 +24156,15 @@ def _subscription_info(sub, today):
         "days_left": days_left,
         "status": state,
         "message": message,
+        # --- new ---
+        "category": getattr(sub, "category", None),
+        "description": getattr(sub, "description", None),
+        "renewal_type": getattr(sub, "renewal_type", None) or "fixed",
+        "last_renewal_date": sub.recharge_date.isoformat() if sub.recharge_date else None,
+        "repeat_every": getattr(sub, "repeat_every", None),
+        "repeat_unit": getattr(sub, "repeat_unit", None),
+        "next_renewal_date": sub.expiry_date.isoformat(),
+        "reminder_start_date": (sub.expiry_date - _td(days=notify)).isoformat(),
     }
 
 
@@ -23881,29 +24197,54 @@ class ThirdPartySubscriptionList(APIView):
 
 
 class ThirdPartySubscriptionCreate(APIView):
-    """POST: api_name, expiry_date (YYYY-MM-DD) required; api_url, amount, recharge_date, notify_before_days optional."""
+    """
+    POST: api_name required.
+      renewal_type = fixed (default) | calendar | duration
+      fixed    : expiry_date (YYYY-MM-DD) required; last_renewal_date optional
+      calendar : last_renewal_date + repeat_every + repeat_unit (month | year)
+      duration : last_renewal_date + repeat_every + repeat_unit (day | week)
+      optional : api_url, amount, category, description, notify_before_days
+    Add ?preview=1 to only calculate next_renewal_date / reminder_start_date (nothing is saved).
+    """
 
     def post(self, request):
         from datetime import date as _date
         d = request.data
+        rtype = str(d.get("renewal_type") or "fixed").strip().lower()
         try:
-            expiry = _parse_sub_date(d.get("expiry_date"))
-            recharge = _parse_sub_date(d.get("recharge_date"))
-        except ValueError:
-            return Response({"status": "error", "message": "Dates must be YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
-        if not d.get("api_name") or not expiry:
-            return Response({"status": "error", "message": "api_name and expiry_date are required"},
-                            status=status.HTTP_400_BAD_REQUEST)
-        sub = models.ThirdPartySubscription.objects.create(
+            last_renewal = _parse_sub_date(d.get("last_renewal_date") or d.get("recharge_date"))
+            expiry_in = _parse_sub_date(d.get("expiry_date"))
+            if rtype not in SUB_RENEWAL_TYPES:
+                raise ValueError("renewal_type must be fixed, calendar or duration")
+            every, unit = _clean_repeat(rtype, d.get("repeat_every"), d.get("repeat_unit"))
+            expiry = _compute_next_renewal(rtype, last_renewal, every, unit, expiry_in)
+        except ValueError as e:
+            msg = str(e)
+            if "time data" in msg or "does not match format" in msg:
+                msg = "Dates must be YYYY-MM-DD"
+            return Response({"status": "error", "message": msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        fields = dict(
             api_name=d.get("api_name"), api_url=d.get("api_url"), amount=d.get("amount") or None,
-            recharge_date=recharge, expiry_date=expiry, notify_before_days=d.get("notify_before_days") or 7,
+            recharge_date=last_renewal, expiry_date=expiry, notify_before_days=d.get("notify_before_days") or 7,
+            category=d.get("category") or None, description=d.get("description") or None,
+            renewal_type=rtype, repeat_every=every, repeat_unit=unit,
         )
+        if str(request.query_params.get("preview", "")).lower() in ("1", "true", "yes"):
+            fields["api_name"] = fields["api_name"] or "Subscription"
+            return Response({"status": "success", "preview": True,
+                             "data": _subscription_info(models.ThirdPartySubscription(**fields), _date.today())})
+        if not d.get("api_name"):
+            return Response({"status": "error", "message": "api_name is required"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        sub = models.ThirdPartySubscription.objects.create(**fields)
         return Response({"status": "success", "data": _subscription_info(sub, _date.today())},
                         status=status.HTTP_201_CREATED)
 
 
 class ThirdPartySubscriptionUpdate(APIView):
-    """PUT/PATCH: update any field. To renew, send the new recharge_date and expiry_date."""
+    """PUT/PATCH: update any field. To renew, send the new last_renewal_date (or recharge_date):
+    for calendar / duration the next renewal date is calculated again. For fixed, send the new expiry_date."""
 
     def put(self, request, pk):
         from datetime import date as _date
@@ -23913,13 +24254,31 @@ class ThirdPartySubscriptionUpdate(APIView):
             return Response({"status": "error", "message": "Not found"}, status=status.HTTP_404_NOT_FOUND)
         d = request.data
         try:
+            rtype = str(d.get("renewal_type") or getattr(sub, "renewal_type", None) or "fixed").strip().lower()
+            if rtype not in SUB_RENEWAL_TYPES:
+                raise ValueError("renewal_type must be fixed, calendar or duration")
+            last_renewal = sub.recharge_date
+            if "last_renewal_date" in d:
+                last_renewal = _parse_sub_date(d.get("last_renewal_date"))
+            elif "recharge_date" in d:
+                last_renewal = _parse_sub_date(d.get("recharge_date"))
+            expiry_in = sub.expiry_date
             if "expiry_date" in d:
-                sub.expiry_date = _parse_sub_date(d.get("expiry_date")) or sub.expiry_date
-            if "recharge_date" in d:
-                sub.recharge_date = _parse_sub_date(d.get("recharge_date"))
-        except ValueError:
-            return Response({"status": "error", "message": "Dates must be YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
-        for f in ("api_name", "api_url", "amount", "notify_before_days", "is_active"):
+                expiry_in = _parse_sub_date(d.get("expiry_date")) or sub.expiry_date
+            every, unit = _clean_repeat(
+                rtype,
+                d.get("repeat_every", getattr(sub, "repeat_every", None)),
+                d.get("repeat_unit", getattr(sub, "repeat_unit", None)),
+            )
+            expiry = _compute_next_renewal(rtype, last_renewal, every, unit, expiry_in)
+        except ValueError as e:
+            msg = str(e)
+            if "time data" in msg or "does not match format" in msg:
+                msg = "Dates must be YYYY-MM-DD"
+            return Response({"status": "error", "message": msg}, status=status.HTTP_400_BAD_REQUEST)
+        sub.renewal_type, sub.repeat_every, sub.repeat_unit = rtype, every, unit
+        sub.recharge_date, sub.expiry_date = last_renewal, expiry
+        for f in ("api_name", "api_url", "amount", "notify_before_days", "is_active", "category", "description"):
             if f in d:
                 setattr(sub, f, d.get(f))
         sub.save()

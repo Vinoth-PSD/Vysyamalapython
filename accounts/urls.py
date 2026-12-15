@@ -263,6 +263,7 @@ urlpatterns = [
     path("daily-work-report/",views.DailyWorkDashboard.as_view(),name="daily-work-report"),
     path("marriage-report/",views.MarriageDashboard.as_view(),name="marriage-report"),
     path("delete-report/",views.DeleteDashboard.as_view(),name="delete-report"),
+    path("intimation-list/",views.IntimationListView.as_view(),name="intimation-list"),
     path("call-management-search/",views.CallManagementSearchAPI.as_view(),name="call-management-search"),
     path("click-to-call/",views.ClickToCallAPI.as_view(),name="call-management-search"),
     path("profiles/export/",views.NewProfileExportAPI.as_view(),name="profiles-export"),
