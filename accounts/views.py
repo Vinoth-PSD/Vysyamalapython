@@ -11363,6 +11363,85 @@ class AdminProfilePDFView(APIView):
 INTIMATION_FORMAT_KEY = "match_intimation"
 
 
+_STATE_SHORT = {
+    "andhra pradesh": "AP", "arunachal pradesh": "AR", "assam": "AS", "bihar": "BR", "chhattisgarh": "CG",
+    "goa": "GA", "gujarat": "GJ", "haryana": "HR", "himachal pradesh": "HP", "jharkhand": "JH",
+    "karnataka": "KA", "kerala": "KL", "madhya pradesh": "MP", "maharashtra": "MH", "manipur": "MN",
+    "meghalaya": "ML", "mizoram": "MZ", "nagaland": "NL", "odisha": "OD", "orissa": "OD", "punjab": "PB",
+    "rajasthan": "RJ", "sikkim": "SK", "tamil nadu": "TN", "tamilnadu": "TN", "telangana": "TS",
+    "tripura": "TR", "uttar pradesh": "UP", "uttarakhand": "UK", "west bengal": "WB", "delhi": "DL",
+    "new delhi": "DL", "puducherry": "PY", "pondicherry": "PY", "jammu and kashmir": "JK",
+    "jammu & kashmir": "JK", "ladakh": "LA", "chandigarh": "CH", "andaman and nicobar islands": "AN",
+    "lakshadweep": "LD", "dadra and nagar haveli": "DN", "daman and diu": "DD",
+}
+
+
+def _short_state(name):
+    """Short form for the Intimation PDF (space constraint). Unknown names are kept as they are."""
+    if not name or str(name).strip() in ("N/A", ""):
+        return "N/A"
+    n = str(name).strip()
+    short = _STATE_SHORT.get(n.lower())
+    if short:
+        return short
+    return n   # not an Indian state (or unknown): keep the full name
+
+
+def _intimation_preferences(profile_id, login_my):
+    """The 'Matching Preferences' box: Age, Star, Profession, Annual Income, State of the member's saved partner preference."""
+    NA = "Any"
+    out = {"Age": NA, "Star": "As per matching star", "Profession": NA, "Annual Income": NA, "State": NA}
+    pref = models.Partnerpref.objects.filter(profile_id=profile_id).first()
+    if not pref:
+        return [{"label": k, "value": v} for k, v in out.items()]
+
+    # Age: same rule as the Matching Profiles list (male -> partner same age or younger; female -> same age or older)
+    try:
+        diff = int(pref.pref_age_differences)
+        diff = diff if diff > 0 else 5
+    except (TypeError, ValueError):
+        diff = 5
+    try:
+        my_age = calculate_age(login_my.Profile_dob)
+        if str(login_my.Gender or "").upper() == "MALE":
+            out["Age"] = "%s\u2013%s years" % (my_age - diff, my_age)
+        else:
+            out["Age"] = "%s\u2013%s years" % (my_age, my_age + diff)
+    except Exception:
+        out["Age"] = "\u00b1%s years" % diff
+
+    def _ids(text):
+        return [int(x) for x in str(text or "").split(",") if x.strip().isdigit()]
+
+    try:
+        ids = _ids(pref.pref_profession)
+        if ids:
+            names = list(Profession.objects.filter(row_id__in=ids).values_list("profession", flat=True))
+            if names:
+                out["Profession"] = ", ".join(names)
+    except Exception:
+        pass
+    try:
+        lo, hi = _ids(pref.pref_anual_income), _ids(getattr(pref, "pref_anual_income_max", ""))
+        lo_t = AnnualIncome.objects.filter(id=lo[0]).values_list("income", flat=True).first() if lo else None
+        hi_t = AnnualIncome.objects.filter(id=hi[0]).values_list("income", flat=True).first() if hi else None
+        if lo_t and hi_t:
+            out["Annual Income"] = "%s \u2013 %s" % (lo_t, hi_t)
+        elif lo_t or hi_t:
+            out["Annual Income"] = lo_t or hi_t
+    except Exception:
+        pass
+    try:
+        ids = _ids(pref.pref_state)
+        if ids:
+            names = list(State.objects.filter(id__in=ids).values_list("name", flat=True))
+            if names:
+                out["State"] = ", ".join(_short_state(n) for n in names)
+    except Exception:
+        pass
+    return [{"label": k, "value": v} for k, v in out.items()]
+
+
 def _intimation_profile_row(profile_id):
     """Basic details of one selected profile for the Intimation table."""
     login = models.Registration1.objects.filter(ProfileId=profile_id).first()
@@ -11410,14 +11489,61 @@ def _intimation_profile_row(profile_id):
 
     father_occupation = (family.father_occupation if family and family.father_occupation else "N/A")
 
+    # ---- extra columns for the new Intimation design ----
+    def _ok(v):
+        return v not in (None, "", "0", "N/A", "~", "None")
+
+    # Education: actual degree details (same rule as Matching Profiles); falls back to highest education
+    actual_degree = ""
+    if edu:
+        try:
+            names = []
+            for x in str(edu.degree or "").split(","):
+                x = x.strip()
+                if x.isdigit() and int(x) != 86:
+                    n = models.MasterhighestEducation.objects.filter(id=int(x)).values_list("degeree_name", flat=True).first()
+                    if n:
+                        names.append(str(n).strip())   # full form as stored, e.g. BTech (Bachelor of Technology)
+            if _ok(edu.other_degree):
+                names.append(str(edu.other_degree).strip())
+            actual_degree = ", ".join(names)
+        except Exception:
+            actual_degree = ""
+    education_text = actual_degree or education
+
+    # Profession
+    profession = "N/A"
+    if edu and edu.profession and str(edu.profession).isdigit():
+        profession = Profession.objects.filter(row_id=int(edu.profession)).values_list("profession", flat=True).first() or "N/A"
+
+    # Company / Business name
+    company = "N/A"
+    if edu:
+        company = get_company_or_business_new(edu.company_name, edu.business_name) or "N/A"
+
+    # Place of stay (work city, else profile city) and State (work state, else profile state)
+    place = (edu.work_city if edu and _ok(edu.work_city) else None) or (login.Profile_city if _ok(login.Profile_city) else None) or "N/A"
+    state_id = (edu.work_state if edu and _ok(edu.work_state) else None) or (login.Profile_state if _ok(login.Profile_state) else None)
+    state_name = "N/A"
+    if state_id:
+        if str(state_id).isdigit():
+            state_name = State.objects.filter(id=int(state_id)).values_list("name", flat=True).first() or "N/A"
+        else:
+            state_name = str(state_id)
+
     return {
         "user_id": login.ProfileId,
         "name": login.Profile_name or "N/A",
         "star": star,
         "age": age,
-        "education": education,
+        "education": education_text,
         "income": income,
         "father_occupation": father_occupation,
+        "profession": profession,
+        "company": company,
+        "place": place,
+        "state": state_name,
+        "state_short": _short_state(state_name),
     }
 
 
@@ -11490,13 +11616,30 @@ def build_intimation_response(request, profile_ids_list, profile_to, action, use
     if not profiles:
         return JsonResponse({"status": "error", "message": "No valid profiles found for the selected ids"}, status=400)
 
+    # Total Matches = ALL matching profiles of this member (same list as the Matching Profiles page),
+    # not only the ones selected for this intimation.
+    try:
+        _, total_matching, _ = Get_profiledata_Matching.get_profile_list(
+            gender=login_my.Gender, profile_id=profile_to, start=0, per_page=1)
+        total_matching = int(total_matching)
+    except Exception as e:
+        print(f"[Intimation] total matches error for {profile_to}: {str(e)}")
+        total_matching = len(profiles)
+
+    try:
+        preferences = _intimation_preferences(profile_to, login_my)
+    except Exception as e:
+        print(f"[Intimation] preferences error for {profile_to}: {str(e)}")
+        preferences = []
+
     context_data = {
         "member": {
             "name": login_my.Profile_name,
             "profile_id": login_my.ProfileId,
             "birth_star": birth_star_name,
         },
-        "total_matching": len(profiles),
+        "total_matching": total_matching,
+        "preferences": preferences,
         "generated_on": timezone.localtime(timezone.now()).strftime("%d-%b-%Y %I:%M %p"),
         "star_cards": star_cards,
         "profiles": profiles,
@@ -24084,62 +24227,16 @@ class ExpiredMembersReportV2(APIView):
         })
 
 # =================== THIRD-PARTY SUBSCRIPTION EXPIRY REMINDERS ===================
-# Three renewal types:
-#   fixed    -> expiry_date is entered by the user (original behaviour, unchanged)
-#   calendar -> next renewal = last renewal date + N month(s)/year(s), same calendar day
-#   duration -> next renewal = last renewal date + N day(s)/week(s)
-# For calendar / duration the expiry_date is calculated and stored, so the reminder logic
-# (days_left <= notify_before_days) is the same for all three types.
-SUB_RENEWAL_TYPES = ("fixed", "calendar", "duration")
-SUB_UNITS_BY_TYPE = {"calendar": ("month", "year"), "duration": ("day", "week")}
-
-
-def _clean_repeat(renewal_type, repeat_every, repeat_unit):
-    """Validate repeat_every / repeat_unit for the renewal type. Returns (int|None, str|None)."""
-    if renewal_type == "fixed":
-        return None, None
-    unit = str(repeat_unit or "").strip().lower().replace("(s)", "")
-    if unit.endswith("s"):
-        unit = unit[:-1]                      # "Months" -> "month"
-    allowed = SUB_UNITS_BY_TYPE[renewal_type]
-    if unit not in allowed:
-        raise ValueError("repeat_unit for %s must be one of: %s" % (renewal_type, ", ".join(allowed)))
-    try:
-        every = int(repeat_every)
-    except (TypeError, ValueError):
-        raise ValueError("repeat_every must be a whole number")
-    if every < 1:
-        raise ValueError("repeat_every must be 1 or more")
-    return every, unit
-
-
-def _compute_next_renewal(renewal_type, last_renewal, repeat_every, repeat_unit, expiry_date):
-    """The date the subscription must be renewed by."""
-    if renewal_type not in SUB_RENEWAL_TYPES:
-        raise ValueError("renewal_type must be fixed, calendar or duration")
-    if renewal_type == "fixed":
-        if not expiry_date:
-            raise ValueError("expiry_date is required for a fixed date subscription")
-        return expiry_date
-    if not last_renewal:
-        raise ValueError("last_renewal_date is required for a %s subscription" % renewal_type)
-    from dateutil.relativedelta import relativedelta
-    step = {"day": "days", "week": "weeks", "month": "months", "year": "years"}[repeat_unit]
-    return last_renewal + relativedelta(**{step: repeat_every})
-
-
 def _subscription_info(sub, today):
     """Days left + popup message for one subscription."""
-    from datetime import timedelta as _td
     days_left = (sub.expiry_date - today).days
     name = sub.api_name
     expiry_txt = sub.expiry_date.strftime("%d-%m-%Y")
-    notify = sub.notify_before_days or 7
     if days_left < 0:
         state, message = "expired", f"{name} subscription expired on {expiry_txt}. Please renew."
     elif days_left == 0:
         state, message = "expiring", f"{name} subscription expires today ({expiry_txt}). Please renew."
-    elif days_left <= notify:
+    elif days_left <= (sub.notify_before_days or 7):
         unit = "day" if days_left == 1 else "days"
         state, message = "expiring", f"{name} subscription expires in {days_left} {unit}. Please renew."
     else:
@@ -24156,15 +24253,6 @@ def _subscription_info(sub, today):
         "days_left": days_left,
         "status": state,
         "message": message,
-        # --- new ---
-        "category": getattr(sub, "category", None),
-        "description": getattr(sub, "description", None),
-        "renewal_type": getattr(sub, "renewal_type", None) or "fixed",
-        "last_renewal_date": sub.recharge_date.isoformat() if sub.recharge_date else None,
-        "repeat_every": getattr(sub, "repeat_every", None),
-        "repeat_unit": getattr(sub, "repeat_unit", None),
-        "next_renewal_date": sub.expiry_date.isoformat(),
-        "reminder_start_date": (sub.expiry_date - _td(days=notify)).isoformat(),
     }
 
 
@@ -24197,54 +24285,29 @@ class ThirdPartySubscriptionList(APIView):
 
 
 class ThirdPartySubscriptionCreate(APIView):
-    """
-    POST: api_name required.
-      renewal_type = fixed (default) | calendar | duration
-      fixed    : expiry_date (YYYY-MM-DD) required; last_renewal_date optional
-      calendar : last_renewal_date + repeat_every + repeat_unit (month | year)
-      duration : last_renewal_date + repeat_every + repeat_unit (day | week)
-      optional : api_url, amount, category, description, notify_before_days
-    Add ?preview=1 to only calculate next_renewal_date / reminder_start_date (nothing is saved).
-    """
+    """POST: api_name, expiry_date (YYYY-MM-DD) required; api_url, amount, recharge_date, notify_before_days optional."""
 
     def post(self, request):
         from datetime import date as _date
         d = request.data
-        rtype = str(d.get("renewal_type") or "fixed").strip().lower()
         try:
-            last_renewal = _parse_sub_date(d.get("last_renewal_date") or d.get("recharge_date"))
-            expiry_in = _parse_sub_date(d.get("expiry_date"))
-            if rtype not in SUB_RENEWAL_TYPES:
-                raise ValueError("renewal_type must be fixed, calendar or duration")
-            every, unit = _clean_repeat(rtype, d.get("repeat_every"), d.get("repeat_unit"))
-            expiry = _compute_next_renewal(rtype, last_renewal, every, unit, expiry_in)
-        except ValueError as e:
-            msg = str(e)
-            if "time data" in msg or "does not match format" in msg:
-                msg = "Dates must be YYYY-MM-DD"
-            return Response({"status": "error", "message": msg}, status=status.HTTP_400_BAD_REQUEST)
-
-        fields = dict(
-            api_name=d.get("api_name"), api_url=d.get("api_url"), amount=d.get("amount") or None,
-            recharge_date=last_renewal, expiry_date=expiry, notify_before_days=d.get("notify_before_days") or 7,
-            category=d.get("category") or None, description=d.get("description") or None,
-            renewal_type=rtype, repeat_every=every, repeat_unit=unit,
-        )
-        if str(request.query_params.get("preview", "")).lower() in ("1", "true", "yes"):
-            fields["api_name"] = fields["api_name"] or "Subscription"
-            return Response({"status": "success", "preview": True,
-                             "data": _subscription_info(models.ThirdPartySubscription(**fields), _date.today())})
-        if not d.get("api_name"):
-            return Response({"status": "error", "message": "api_name is required"},
+            expiry = _parse_sub_date(d.get("expiry_date"))
+            recharge = _parse_sub_date(d.get("recharge_date"))
+        except ValueError:
+            return Response({"status": "error", "message": "Dates must be YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
+        if not d.get("api_name") or not expiry:
+            return Response({"status": "error", "message": "api_name and expiry_date are required"},
                             status=status.HTTP_400_BAD_REQUEST)
-        sub = models.ThirdPartySubscription.objects.create(**fields)
+        sub = models.ThirdPartySubscription.objects.create(
+            api_name=d.get("api_name"), api_url=d.get("api_url"), amount=d.get("amount") or None,
+            recharge_date=recharge, expiry_date=expiry, notify_before_days=d.get("notify_before_days") or 7,
+        )
         return Response({"status": "success", "data": _subscription_info(sub, _date.today())},
                         status=status.HTTP_201_CREATED)
 
 
 class ThirdPartySubscriptionUpdate(APIView):
-    """PUT/PATCH: update any field. To renew, send the new last_renewal_date (or recharge_date):
-    for calendar / duration the next renewal date is calculated again. For fixed, send the new expiry_date."""
+    """PUT/PATCH: update any field. To renew, send the new recharge_date and expiry_date."""
 
     def put(self, request, pk):
         from datetime import date as _date
@@ -24254,31 +24317,13 @@ class ThirdPartySubscriptionUpdate(APIView):
             return Response({"status": "error", "message": "Not found"}, status=status.HTTP_404_NOT_FOUND)
         d = request.data
         try:
-            rtype = str(d.get("renewal_type") or getattr(sub, "renewal_type", None) or "fixed").strip().lower()
-            if rtype not in SUB_RENEWAL_TYPES:
-                raise ValueError("renewal_type must be fixed, calendar or duration")
-            last_renewal = sub.recharge_date
-            if "last_renewal_date" in d:
-                last_renewal = _parse_sub_date(d.get("last_renewal_date"))
-            elif "recharge_date" in d:
-                last_renewal = _parse_sub_date(d.get("recharge_date"))
-            expiry_in = sub.expiry_date
             if "expiry_date" in d:
-                expiry_in = _parse_sub_date(d.get("expiry_date")) or sub.expiry_date
-            every, unit = _clean_repeat(
-                rtype,
-                d.get("repeat_every", getattr(sub, "repeat_every", None)),
-                d.get("repeat_unit", getattr(sub, "repeat_unit", None)),
-            )
-            expiry = _compute_next_renewal(rtype, last_renewal, every, unit, expiry_in)
-        except ValueError as e:
-            msg = str(e)
-            if "time data" in msg or "does not match format" in msg:
-                msg = "Dates must be YYYY-MM-DD"
-            return Response({"status": "error", "message": msg}, status=status.HTTP_400_BAD_REQUEST)
-        sub.renewal_type, sub.repeat_every, sub.repeat_unit = rtype, every, unit
-        sub.recharge_date, sub.expiry_date = last_renewal, expiry
-        for f in ("api_name", "api_url", "amount", "notify_before_days", "is_active", "category", "description"):
+                sub.expiry_date = _parse_sub_date(d.get("expiry_date")) or sub.expiry_date
+            if "recharge_date" in d:
+                sub.recharge_date = _parse_sub_date(d.get("recharge_date"))
+        except ValueError:
+            return Response({"status": "error", "message": "Dates must be YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
+        for f in ("api_name", "api_url", "amount", "notify_before_days", "is_active"):
             if f in d:
                 setattr(sub, f, d.get(f))
         sub.save()
