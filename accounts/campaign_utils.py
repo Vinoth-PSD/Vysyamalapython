@@ -22,6 +22,22 @@ PLAN_GROUPS = {
 }
 # "private" -> plan_name contains "Private";  "others" -> every plan id not listed above
 
+# Profile status shown on screen -> logindetails.status
+# Accepts the label ("Hidden Profiles", "newly_registered") or the status code (0-4)
+PROFILE_STATUS_CODES = {
+    "newlyregistered": 0, "0": 0,
+    "approved": 1, "1": 1,
+    "pending": 2, "2": 2,
+    "hidden": 3, "hiddenprofiles": 3, "3": 3,
+    "deleted": 4, "deletedprofiles": 4, "4": 4,
+}
+DELETED_STATUS = 4
+
+
+def _status_key(value):
+    """'Newly Registered' / 'newly_registered' -> 'newlyregistered'"""
+    return re.sub(r"[\s_\-]", "", value.lower())
+
 
 def _as_list(value):
     if value is None or value == "":
@@ -36,9 +52,9 @@ def build_audience(filters):
     where = [
         "ld.fcm_token IS NOT NULL",
         "ld.fcm_token <> ''",
-        "(ld.status IS NULL OR ld.status <> 4)",
     ]
     params = []
+    status_codes = []
 
     profile_ids = _as_list(f.get("profile_ids"))
     if profile_ids:
@@ -51,9 +67,16 @@ def build_audience(filters):
             where.append("LOWER(ld.Gender) IN (%s)" % ",".join(["%s"] * len(genders)))
             params += genders
 
+        selected = _as_list(f.get("profile_status"))
+        status_codes = sorted({PROFILE_STATUS_CODES[_status_key(s)] for s in selected
+                               if _status_key(s) in PROFILE_STATUS_CODES})
+        if status_codes:
+            where.append("ld.status IN (%s)" % ",".join(["%s"] * len(status_codes)))
+            params += status_codes
+
         clauses = []
         grouped_ids = [pid for ids in PLAN_GROUPS.values() for pid in ids]
-        for key in [s.lower() for s in _as_list(f.get("profile_status"))]:
+        for key in [s.lower() for s in selected]:
             if key in PLAN_GROUPS:
                 ids = PLAN_GROUPS[key]
                 clauses.append("ld.Plan_id IN (%s)" % ",".join(["%s"] * len(ids)))
@@ -65,6 +88,10 @@ def build_audience(filters):
                 params += [str(i) for i in grouped_ids]
         if clauses:
             where.append("(" + " OR ".join(clauses) + ")")
+
+        # a status was sent but none is recognised -> send to nobody, not to everybody
+        if selected and not status_codes and not clauses:
+            where.append("1 = 0")
 
         age_expr = "TIMESTAMPDIFF(YEAR, ld.Profile_dob, CURDATE())"
         if str(f.get("age_from") or "").isdigit():
@@ -88,6 +115,10 @@ def build_audience(filters):
                 "AND ph.birthstar_name IN (%s))" % ",".join(["%s"] * len(stars))
             )
             params += stars
+
+    # deleted profiles stay excluded unless "Deleted Profiles" is ticked
+    if DELETED_STATUS not in status_codes:
+        where.append("(ld.status IS NULL OR ld.status <> 4)")
 
     sql = (
         "SELECT ld.ProfileId, ld.Profile_name, ld.Profile_city, ld.fcm_token, pl.plan_name, "

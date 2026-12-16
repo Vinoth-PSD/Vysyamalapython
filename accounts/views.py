@@ -18287,6 +18287,7 @@ class MarriageDashboard(APIView):
         fop_settle_vys = fop_settle_oth = fop_both = fop_single =0
         nm_date = ne_date = nm_photo = ne_photo = 0
         mp_received = 0
+        admin_vys = admin_oth = 0   # Admin Settle Thru card
         wish_card_accept = wish_card_rejected = instagram_accept = 0
         upcoming_marriage = current_month_marriage =0
         assigned_to=0
@@ -18296,6 +18297,12 @@ class MarriageDashboard(APIView):
             state = safe_int(x.get("Profile_state"))
             marriage_date = to_date_safe(x.get("marriagedate"))
             settle = to_date_safe(x.get("settledthru"))
+            # Admin Settle Thru: Vysyamala vs everything else that was filled ('Select'/blank = not chosen)
+            _adm = str(x.get("admin_settled_thru") or "").strip().lower()
+            if _adm == "vysyamala":
+                admin_vys += 1
+            elif _adm and _adm != "select":
+                admin_oth += 1
             mr_id = to_date_safe(x.get("groombridevysysaid"))
             eng_date = to_date_safe(x.get("engagementdate"))
             marriage_photo = to_date_safe(x.get("marriagephotodetails"))
@@ -18424,6 +18431,11 @@ class MarriageDashboard(APIView):
             "marriage_status_counts": {
                 "marriage_settled": marriage_settled_count,
                 "got_married": got_married_count
+            },
+            "admin_settle_thru": {
+                "total": admin_vys + admin_oth,
+                "vysyamala": admin_vys,
+                "others": admin_oth
             },
             "state_counts": state_counts,
             "plan_counts":{
