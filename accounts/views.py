@@ -24227,16 +24227,62 @@ class ExpiredMembersReportV2(APIView):
         })
 
 # =================== THIRD-PARTY SUBSCRIPTION EXPIRY REMINDERS ===================
+# Three renewal types:
+#   fixed    -> expiry_date is entered by the user (original behaviour, unchanged)
+#   calendar -> next renewal = last renewal date + N month(s)/year(s), same calendar day
+#   duration -> next renewal = last renewal date + N day(s)/week(s)
+# For calendar / duration the expiry_date is calculated and stored, so the reminder logic
+# (days_left <= notify_before_days) is the same for all three types.
+SUB_RENEWAL_TYPES = ("fixed", "calendar", "duration")
+SUB_UNITS_BY_TYPE = {"calendar": ("month", "year"), "duration": ("day", "week")}
+
+
+def _clean_repeat(renewal_type, repeat_every, repeat_unit):
+    """Validate repeat_every / repeat_unit for the renewal type. Returns (int|None, str|None)."""
+    if renewal_type == "fixed":
+        return None, None
+    unit = str(repeat_unit or "").strip().lower().replace("(s)", "")
+    if unit.endswith("s"):
+        unit = unit[:-1]                      # "Months" -> "month"
+    allowed = SUB_UNITS_BY_TYPE[renewal_type]
+    if unit not in allowed:
+        raise ValueError("repeat_unit for %s must be one of: %s" % (renewal_type, ", ".join(allowed)))
+    try:
+        every = int(repeat_every)
+    except (TypeError, ValueError):
+        raise ValueError("repeat_every must be a whole number")
+    if every < 1:
+        raise ValueError("repeat_every must be 1 or more")
+    return every, unit
+
+
+def _compute_next_renewal(renewal_type, last_renewal, repeat_every, repeat_unit, expiry_date):
+    """The date the subscription must be renewed by."""
+    if renewal_type not in SUB_RENEWAL_TYPES:
+        raise ValueError("renewal_type must be fixed, calendar or duration")
+    if renewal_type == "fixed":
+        if not expiry_date:
+            raise ValueError("expiry_date is required for a fixed date subscription")
+        return expiry_date
+    if not last_renewal:
+        raise ValueError("last_renewal_date is required for a %s subscription" % renewal_type)
+    from dateutil.relativedelta import relativedelta
+    step = {"day": "days", "week": "weeks", "month": "months", "year": "years"}[repeat_unit]
+    return last_renewal + relativedelta(**{step: repeat_every})
+
+
 def _subscription_info(sub, today):
     """Days left + popup message for one subscription."""
+    from datetime import timedelta as _td
     days_left = (sub.expiry_date - today).days
     name = sub.api_name
     expiry_txt = sub.expiry_date.strftime("%d-%m-%Y")
+    notify = sub.notify_before_days or 7
     if days_left < 0:
         state, message = "expired", f"{name} subscription expired on {expiry_txt}. Please renew."
     elif days_left == 0:
         state, message = "expiring", f"{name} subscription expires today ({expiry_txt}). Please renew."
-    elif days_left <= (sub.notify_before_days or 7):
+    elif days_left <= notify:
         unit = "day" if days_left == 1 else "days"
         state, message = "expiring", f"{name} subscription expires in {days_left} {unit}. Please renew."
     else:
@@ -24253,6 +24299,15 @@ def _subscription_info(sub, today):
         "days_left": days_left,
         "status": state,
         "message": message,
+        # --- new ---
+        "category": getattr(sub, "category", None),
+        "description": getattr(sub, "description", None),
+        "renewal_type": getattr(sub, "renewal_type", None) or "fixed",
+        "last_renewal_date": sub.recharge_date.isoformat() if sub.recharge_date else None,
+        "repeat_every": getattr(sub, "repeat_every", None),
+        "repeat_unit": getattr(sub, "repeat_unit", None),
+        "next_renewal_date": sub.expiry_date.isoformat(),
+        "reminder_start_date": (sub.expiry_date - _td(days=notify)).isoformat(),
     }
 
 
@@ -24285,29 +24340,54 @@ class ThirdPartySubscriptionList(APIView):
 
 
 class ThirdPartySubscriptionCreate(APIView):
-    """POST: api_name, expiry_date (YYYY-MM-DD) required; api_url, amount, recharge_date, notify_before_days optional."""
+    """
+    POST: api_name required.
+      renewal_type = fixed (default) | calendar | duration
+      fixed    : expiry_date (YYYY-MM-DD) required; last_renewal_date optional
+      calendar : last_renewal_date + repeat_every + repeat_unit (month | year)
+      duration : last_renewal_date + repeat_every + repeat_unit (day | week)
+      optional : api_url, amount, category, description, notify_before_days
+    Add ?preview=1 to only calculate next_renewal_date / reminder_start_date (nothing is saved).
+    """
 
     def post(self, request):
         from datetime import date as _date
         d = request.data
+        rtype = str(d.get("renewal_type") or "fixed").strip().lower()
         try:
-            expiry = _parse_sub_date(d.get("expiry_date"))
-            recharge = _parse_sub_date(d.get("recharge_date"))
-        except ValueError:
-            return Response({"status": "error", "message": "Dates must be YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
-        if not d.get("api_name") or not expiry:
-            return Response({"status": "error", "message": "api_name and expiry_date are required"},
-                            status=status.HTTP_400_BAD_REQUEST)
-        sub = models.ThirdPartySubscription.objects.create(
+            last_renewal = _parse_sub_date(d.get("last_renewal_date") or d.get("recharge_date"))
+            expiry_in = _parse_sub_date(d.get("expiry_date"))
+            if rtype not in SUB_RENEWAL_TYPES:
+                raise ValueError("renewal_type must be fixed, calendar or duration")
+            every, unit = _clean_repeat(rtype, d.get("repeat_every"), d.get("repeat_unit"))
+            expiry = _compute_next_renewal(rtype, last_renewal, every, unit, expiry_in)
+        except ValueError as e:
+            msg = str(e)
+            if "time data" in msg or "does not match format" in msg:
+                msg = "Dates must be YYYY-MM-DD"
+            return Response({"status": "error", "message": msg}, status=status.HTTP_400_BAD_REQUEST)
+
+        fields = dict(
             api_name=d.get("api_name"), api_url=d.get("api_url"), amount=d.get("amount") or None,
-            recharge_date=recharge, expiry_date=expiry, notify_before_days=d.get("notify_before_days") or 7,
+            recharge_date=last_renewal, expiry_date=expiry, notify_before_days=d.get("notify_before_days") or 7,
+            category=d.get("category") or None, description=d.get("description") or None,
+            renewal_type=rtype, repeat_every=every, repeat_unit=unit,
         )
+        if str(request.query_params.get("preview", "")).lower() in ("1", "true", "yes"):
+            fields["api_name"] = fields["api_name"] or "Subscription"
+            return Response({"status": "success", "preview": True,
+                             "data": _subscription_info(models.ThirdPartySubscription(**fields), _date.today())})
+        if not d.get("api_name"):
+            return Response({"status": "error", "message": "api_name is required"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        sub = models.ThirdPartySubscription.objects.create(**fields)
         return Response({"status": "success", "data": _subscription_info(sub, _date.today())},
                         status=status.HTTP_201_CREATED)
 
 
 class ThirdPartySubscriptionUpdate(APIView):
-    """PUT/PATCH: update any field. To renew, send the new recharge_date and expiry_date."""
+    """PUT/PATCH: update any field. To renew, send the new last_renewal_date (or recharge_date):
+    for calendar / duration the next renewal date is calculated again. For fixed, send the new expiry_date."""
 
     def put(self, request, pk):
         from datetime import date as _date
@@ -24317,13 +24397,31 @@ class ThirdPartySubscriptionUpdate(APIView):
             return Response({"status": "error", "message": "Not found"}, status=status.HTTP_404_NOT_FOUND)
         d = request.data
         try:
+            rtype = str(d.get("renewal_type") or getattr(sub, "renewal_type", None) or "fixed").strip().lower()
+            if rtype not in SUB_RENEWAL_TYPES:
+                raise ValueError("renewal_type must be fixed, calendar or duration")
+            last_renewal = sub.recharge_date
+            if "last_renewal_date" in d:
+                last_renewal = _parse_sub_date(d.get("last_renewal_date"))
+            elif "recharge_date" in d:
+                last_renewal = _parse_sub_date(d.get("recharge_date"))
+            expiry_in = sub.expiry_date
             if "expiry_date" in d:
-                sub.expiry_date = _parse_sub_date(d.get("expiry_date")) or sub.expiry_date
-            if "recharge_date" in d:
-                sub.recharge_date = _parse_sub_date(d.get("recharge_date"))
-        except ValueError:
-            return Response({"status": "error", "message": "Dates must be YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
-        for f in ("api_name", "api_url", "amount", "notify_before_days", "is_active"):
+                expiry_in = _parse_sub_date(d.get("expiry_date")) or sub.expiry_date
+            every, unit = _clean_repeat(
+                rtype,
+                d.get("repeat_every", getattr(sub, "repeat_every", None)),
+                d.get("repeat_unit", getattr(sub, "repeat_unit", None)),
+            )
+            expiry = _compute_next_renewal(rtype, last_renewal, every, unit, expiry_in)
+        except ValueError as e:
+            msg = str(e)
+            if "time data" in msg or "does not match format" in msg:
+                msg = "Dates must be YYYY-MM-DD"
+            return Response({"status": "error", "message": msg}, status=status.HTTP_400_BAD_REQUEST)
+        sub.renewal_type, sub.repeat_every, sub.repeat_unit = rtype, every, unit
+        sub.recharge_date, sub.expiry_date = last_renewal, expiry
+        for f in ("api_name", "api_url", "amount", "notify_before_days", "is_active", "category", "description"):
             if f in d:
                 setattr(sub, f, d.get(f))
         sub.save()
