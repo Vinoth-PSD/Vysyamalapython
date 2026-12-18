@@ -24612,3 +24612,14 @@ class CampaignCancel(APIView):
                             status=status.HTTP_400_BAD_REQUEST)
         return Response({"status": "success"})
 # =================== END PUSH NOTIFICATION CAMPAIGNS ===================
+
+@require_GET
+def banner_details(request):
+    data = {
+        "image_path":"https://vysyamat.blob.core.windows.net/vysyamala/vysyanala_githa_kalyanam.png",
+        "start_date": "2026-12-18",
+        "end_date": "2027-01-04",
+        "status": True
+    }
+
+    return JsonResponse(data, status=200)
