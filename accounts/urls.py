@@ -387,5 +387,6 @@ path(
     path('campaigns/<int:pk>/', views.CampaignDetail.as_view(), name='campaign-detail'),
     path('campaigns/<int:pk>/send/', views.CampaignSendNow.as_view(), name='campaign-send-now'),
     path('campaigns/<int:pk>/cancel/', views.CampaignCancel.as_view(), name='campaign-cancel'),
+    path("banner-details/", views.banner_details, name="banner_details"),
 
 ]
