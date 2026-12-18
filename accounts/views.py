@@ -24621,7 +24621,9 @@ def banner_details(request):
         "image_path": "https://vysyamat.blob.core.windows.net/vysyamala/vysyanala_githa_kalyanam.png",
         "start_date": "2026-12-18",
         "end_date": "2026-12-31",
-        "status": True
+        "status": True,
+        "url_status": True,
+        "web_url":"https://vysyamala.com/Event/GodhaKalyanam"
     }
 
     return JsonResponse(data, status=200)
