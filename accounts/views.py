@@ -24611,6 +24611,99 @@ class CampaignCancel(APIView):
             return Response({"status": "error", "message": "Only draft or scheduled campaigns can be cancelled"},
                             status=status.HTTP_400_BAD_REQUEST)
         return Response({"status": "success"})
+# ---------------- New Profile Matches (manual push for a newly registered profile) ----------------
+
+_NP_MATCH_TYPES = {"new_profile_preference": 1, "existing_preference": 2}
+
+
+def _np_scenario(value):
+    """match_type -> internal scenario number. Accepts the names (or 1 / 2)."""
+    key = str(value or "new_profile_preference").strip().lower()
+    if key in _NP_MATCH_TYPES:
+        return _NP_MATCH_TYPES[key]
+    return int(key) if key in ("1", "2") else None
+
+
+def _np_bad(message, code=status.HTTP_400_BAD_REQUEST):
+    return Response({"status": "error", "message": message}, status=code)
+
+
+class NewProfileList(APIView):
+    """GET: recently registered profiles. Optional ?days=30 &status=newly_registered &search=<id or name>"""
+
+    def get(self, request):
+        from accounts import campaign_utils as cu
+        try:
+            days = max(1, min(int(request.query_params.get("days", 30)), 365))
+        except ValueError:
+            return _np_bad("days must be a number")
+        rows = cu.list_new_profiles(days=days,
+                                    status=request.query_params.get("status"),
+                                    search=request.query_params.get("search"))
+        data = [{
+            "profile_id": r["ProfileId"],
+            "profile_name": r["Profile_name"],
+            "gender": r["Gender"],
+            "age": r["age"],
+            "city": r["Profile_city"],
+            "profile_status": r["status"],
+            "date_of_join": str(r["DateOfJoin"]) if r["DateOfJoin"] else None,
+            "has_preferences": bool(r["has_preferences"]),
+            "sent_count": r["sent_count"],               # how many pushes already went out for this profile
+        } for r in rows]
+        return Response({"status": "success", "count": len(data), "data": data})
+
+
+class NewProfileMatches(APIView):
+    """GET ?scenario=1 (matches what she wants) or ?scenario=2 (men whose preferences she fits)."""
+
+    def get(self, request, profile_id):
+        from accounts import campaign_utils as cu
+        scenario = _np_scenario(request.query_params.get("match_type"))
+        if scenario is None:
+            return _np_bad("match_type must be new_profile_preference or existing_preference")
+        matches, error = cu.get_new_profile_matches(profile_id, scenario)
+        if matches is None:
+            return _np_bad(error, status.HTTP_404_NOT_FOUND)
+        return Response({
+            "status": "success",
+            "message": error,                                   # e.g. 'no partner preferences yet', else null
+            "new_profile_id": profile_id,
+            "match_type": "new_profile_preference" if scenario == 1 else "existing_preference",
+            "default_message": cu.default_new_match_message(
+                scenario, (cu.get_new_profile(profile_id) or {}).get("Gender")),
+            "summary": {
+                "total_matches": len(matches),
+                "with_push_token": sum(1 for m in matches if m["has_push_token"]),
+                "without_push_token": sum(1 for m in matches if not m["has_push_token"]),
+                "already_notified": sum(1 for m in matches if m["already_notified"]),
+            },
+            "data": matches,
+        })
+
+
+class NewProfileSend(APIView):
+    """POST {scenario, recipient_ids:[...], message?, title?, sent_by?, resend?} -> push ONLY to those ids."""
+
+    def post(self, request, profile_id):
+        from accounts import campaign_utils as cu
+        scenario = _np_scenario(request.data.get("match_type"))
+        if scenario is None:
+            return _np_bad("match_type must be new_profile_preference or existing_preference")
+        ids = request.data.get("recipient_ids")
+        if not isinstance(ids, (list, tuple)) or not ids:
+            return _np_bad("recipient_ids must be a non-empty list of profile ids")
+        result, error = cu.send_new_profile_push(
+            profile_id, scenario, ids,
+            message=request.data.get("message"),
+            title=request.data.get("title"),
+            sent_by=request.data.get("sent_by"),
+            resend=str(request.data.get("resend", "")).lower() in ("1", "true", "yes"),
+        )
+        if result is None:
+            return _np_bad(error, status.HTTP_404_NOT_FOUND if error == "Profile not found" else status.HTTP_400_BAD_REQUEST)
+        return Response({"status": "success", "data": result})
+# ---------------- END New Profile Matches ----------------
 # =================== END PUSH NOTIFICATION CAMPAIGNS ===================
 
 

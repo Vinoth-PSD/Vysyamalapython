@@ -6022,3 +6022,23 @@ class CampaignLog(models.Model):
     class Meta:
         managed = False
         db_table = 'campaign_logs'
+
+
+class CampaignMatchLog(models.Model):
+    """One row per matching user for every 'New Profile Matches' push (sent / failed / not_sent)."""
+    id = models.AutoField(primary_key=True)
+    new_profile_id = models.CharField(max_length=50)
+    scenario = models.SmallIntegerField()                       # 1 or 2
+    recipient_id = models.CharField(max_length=50)
+    push_token = models.CharField(max_length=255, null=True, blank=True)
+    status = models.CharField(max_length=20)                    # sent / failed / not_sent
+    error = models.CharField(max_length=500, null=True, blank=True)
+    ticket_id = models.CharField(max_length=100, null=True, blank=True)
+    title = models.CharField(max_length=200, null=True, blank=True)
+    message = models.TextField(null=True, blank=True)
+    sent_by = models.CharField(max_length=50, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        managed = False
+        db_table = 'campaign_match_logs'

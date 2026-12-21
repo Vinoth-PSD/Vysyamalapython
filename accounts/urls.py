@@ -387,6 +387,9 @@ path(
     path('campaigns/<int:pk>/', views.CampaignDetail.as_view(), name='campaign-detail'),
     path('campaigns/<int:pk>/send/', views.CampaignSendNow.as_view(), name='campaign-send-now'),
     path('campaigns/<int:pk>/cancel/', views.CampaignCancel.as_view(), name='campaign-cancel'),
+    path('campaigns/new-profiles/', views.NewProfileList.as_view(), name='campaign-new-profiles'),
+    path('campaigns/new-profiles/<str:profile_id>/matches/', views.NewProfileMatches.as_view(), name='campaign-new-profile-matches'),
+    path('campaigns/new-profiles/<str:profile_id>/send/', views.NewProfileSend.as_view(), name='campaign-new-profile-send'),
     path("banner-details/", views.banner_details, name="banner_details"),
 
 ]

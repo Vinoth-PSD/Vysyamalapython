@@ -253,3 +253,303 @@ def run_campaign(campaign_id):
         camp.status, camp.note = "sent", None
     camp.save()
     return camp
+
+# =====================================================================================
+# NEW PROFILE MATCHES  (everything below is new - nothing above was changed)
+# A newly registered profile -> list the existing profiles it matches -> admin ticks
+# some -> manual push -> one log row per person in campaign_match_logs.
+#   scenario 1: existing profiles that match what the NEW profile wants
+#   scenario 2: existing profiles whose own preferences the NEW profile fits
+# =====================================================================================
+NEW_MATCH_TITLE = "New Profile Match"
+NEW_MATCH_SCENARIOS = (1, 2)
+_ID_CHUNK = 500
+
+
+def default_new_match_message(scenario, new_gender):
+    """Sample texts from the requirement; scenario 2 says male/female."""
+    who = "female" if str(new_gender or "").lower() == "female" else "male"
+    if int(scenario) == 2:
+        return (f"Good News! A new {who} profile has recently registered on Vysyamala and matches your "
+                "partner preferences. Explore the profile and see if it is the right match for you!")
+    return ("Good News! A new profile has been registered that matches your partner preferences. "
+            "Log in to Vysyamala and explore the profile now!")
+
+
+def _rows(sql, params=None):
+    with connection.cursor() as cur:
+        cur.execute(sql, params or [])
+        cols = [c[0] for c in cur.description]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def get_new_profile(profile_id):
+    rows = _rows(
+        "SELECT ProfileId, Profile_name, Gender, Profile_city, status, DateOfJoin, "
+        "TIMESTAMPDIFF(YEAR, Profile_dob, CURDATE()) AS age "
+        "FROM logindetails WHERE ProfileId = %s LIMIT 1", [profile_id])
+    return rows[0] if rows else None
+
+
+def list_new_profiles(days=30, status=None, search=None, limit=200):
+    """Recently registered APPROVED profiles for the 'New Profile Matches' list (date filter = days)."""
+    where = ["DATE(ld.DateOfJoin) >= DATE_SUB(CURDATE(), INTERVAL %s DAY)"]
+    params = [int(days)]
+    where.append("ld.status = 1")                       # Approved profiles only (pending / newly registered excluded)
+    if search:
+        where.append("(ld.ProfileId LIKE %s OR ld.Profile_name LIKE %s)")
+        params += [f"%{search.strip()}%"] * 2
+    sql = (
+        "SELECT ld.ProfileId, ld.Profile_name, ld.Gender, ld.Profile_city, ld.status, ld.DateOfJoin, "
+        "TIMESTAMPDIFF(YEAR, ld.Profile_dob, CURDATE()) AS age, "
+        "EXISTS (SELECT 1 FROM profile_partner_pref pp WHERE pp.profile_id = ld.ProfileId) AS has_preferences, "
+        "(SELECT COUNT(*) FROM campaign_match_logs l WHERE l.new_profile_id = ld.ProfileId "
+        " AND l.status = 'sent') AS sent_count "
+        "FROM logindetails ld WHERE " + " AND ".join(where) +
+        " ORDER BY ld.DateOfJoin DESC LIMIT %s"
+    )
+    params.append(int(limit))
+    return _rows(sql, params)
+
+
+def _forward_match_ids(profile_id, gender):
+    """Scenario 1 - REUSES the existing matching code (same as the admin 'matching profiles' list)."""
+    from accounts.models import Get_profiledata_Matching
+    _details, _total, all_ids = Get_profiledata_Matching.get_profile_list(
+        gender=gender, profile_id=profile_id, start=0, per_page=1000000)
+    return list(dict.fromkeys(all_ids.values()))           # keeps order, no duplicates
+
+
+# Age window the other person's own preference allows (same rule as the forward matching code):
+#   male  looks for a woman born 0..N years AFTER him,  female looks for a man born 0..N years BEFORE her
+_REV_AGE_DIFF = "IF(CAST(b.pref_age_differences AS UNSIGNED) > 0, CAST(b.pref_age_differences AS UNSIGNED), 5)"
+
+_REVERSE_SQL = """
+SELECT DISTINCT a.ProfileId
+FROM logindetails a
+JOIN profile_partner_pref b ON b.profile_id = a.ProfileId
+JOIN logindetails n ON n.ProfileId = %s
+JOIN profile_edudetails fn ON fn.profile_id = n.ProfileId
+JOIN profile_familydetails c_n ON c_n.profile_id = n.ProfileId
+JOIN profile_horoscope hn ON hn.profile_id = n.ProfileId
+LEFT JOIN profile_familydetails c ON c.profile_id = a.ProfileId
+LEFT JOIN mastergothram_names_single mgs_a ON mgs_a.id = c.suya_gothram_admin
+LEFT JOIN mastergothram_names_single mgs_n ON mgs_n.id = c_n.suya_gothram_admin
+WHERE LOWER(a.Gender) IN ('male', 'female')
+  AND LOWER(a.Gender) <> LOWER(n.Gender)
+  AND a.ProfileId <> n.ProfileId
+  AND a.status = 1
+
+  -- age
+  AND (
+        (LOWER(a.Gender) = 'male'
+            AND n.Profile_dob BETWEEN a.Profile_dob AND DATE_ADD(a.Profile_dob, INTERVAL {age} YEAR))
+     OR (LOWER(a.Gender) = 'female'
+            AND n.Profile_dob BETWEEN DATE_SUB(a.Profile_dob, INTERVAL {age} YEAR) AND a.Profile_dob)
+  )
+  -- height
+  AND (b.pref_height_from IS NULL OR b.pref_height_from IN ('', '0')
+       OR CAST(n.Profile_height AS DECIMAL(10,2)) >= CAST(b.pref_height_from AS DECIMAL(10,2)))
+  AND (b.pref_height_to IS NULL OR b.pref_height_to IN ('', '0')
+       OR CAST(n.Profile_height AS DECIMAL(10,2)) <= CAST(b.pref_height_to AS DECIMAL(10,2)))
+  -- marital status
+  AND (b.pref_marital_status IS NULL OR b.pref_marital_status = ''
+       OR FIND_IN_SET(n.Profile_marital_status, b.pref_marital_status) > 0)
+  -- education
+  AND (b.pref_education IS NULL OR b.pref_education = ''
+       OR FIND_IN_SET(fn.highest_education, b.pref_education) > 0)
+  -- annual income: min only, max only or both (profile with no income is not excluded, like the forward code)
+  AND (fn.anual_income IS NULL OR fn.anual_income = ''
+       OR (
+            (b.pref_anual_income IS NULL OR b.pref_anual_income IN ('', '0', 'null')
+                OR CAST(fn.anual_income AS UNSIGNED) >= CAST(b.pref_anual_income AS UNSIGNED))
+        AND (b.pref_anual_income_max IS NULL OR b.pref_anual_income_max IN ('', '0', 'null')
+                OR CAST(fn.anual_income AS UNSIGNED) <= CAST(b.pref_anual_income_max AS UNSIGNED))
+       ))
+  -- chevvai dosham
+  AND (LOWER(IFNULL(b.pref_chevvai, '')) NOT IN ('yes', 'no')
+       OR (LOWER(b.pref_chevvai) = 'yes' AND (LOWER(hn.calc_chevvai_dhosham) IN ('yes', 'true', '1')
+            OR hn.calc_chevvai_dhosham IS NULL OR hn.calc_chevvai_dhosham = ''))
+       OR (LOWER(b.pref_chevvai) = 'no' AND (LOWER(hn.calc_chevvai_dhosham) IN ('no', 'false', '2')
+            OR hn.calc_chevvai_dhosham IS NULL OR hn.calc_chevvai_dhosham = '')))
+  -- ragu / kethu dosham
+  AND (LOWER(IFNULL(b.pref_ragukethu, '')) NOT IN ('yes', 'no')
+       OR (LOWER(b.pref_ragukethu) = 'yes' AND (LOWER(hn.calc_raguketu_dhosham) IN ('yes', 'true', '1')
+            OR hn.calc_raguketu_dhosham IS NULL OR hn.calc_raguketu_dhosham = ''))
+       OR (LOWER(b.pref_ragukethu) = 'no' AND (LOWER(hn.calc_raguketu_dhosham) IN ('no', 'false', '2')
+            OR hn.calc_raguketu_dhosham IS NULL OR hn.calc_raguketu_dhosham = '')))
+  -- foreign interest
+  AND (LOWER(IFNULL(b.pref_foreign_intrest, '')) NOT IN ('yes', 'no')
+       OR (LOWER(b.pref_foreign_intrest) = 'yes'
+            AND ((fn.work_country <> '1' AND fn.work_country IS NOT NULL AND fn.work_country <> '')
+              OR (n.Profile_country <> '1' AND n.Profile_country IS NOT NULL AND n.Profile_country <> '')))
+       OR (LOWER(b.pref_foreign_intrest) = 'no'
+            AND n.Profile_country = '1'
+            AND (fn.work_country = '1' OR fn.work_country IS NULL OR fn.work_country = '')))
+  -- family status
+  AND (b.pref_family_status IS NULL OR b.pref_family_status = ''
+       OR c_n.family_status IS NULL OR c_n.family_status = ''
+       OR FIND_IN_SET(c_n.family_status, b.pref_family_status) > 0)
+  -- state
+  AND (b.pref_state IS NULL OR b.pref_state = ''
+       OR n.Profile_state IS NULL OR n.Profile_state = ''
+       OR FIND_IN_SET(fn.work_state, b.pref_state) > 0
+       OR FIND_IN_SET(n.Profile_state, b.pref_state) > 0)
+  -- star - rasi
+  AND (b.pref_porutham_star_rasi IS NULL OR b.pref_porutham_star_rasi = ''
+       OR FIND_IN_SET(CONCAT(hn.birthstar_name, '-', hn.birth_rasi_name), b.pref_porutham_star_rasi) > 0)
+  -- degree / field of study
+  AND (b.degree IS NULL OR b.degree = '' OR fn.degree IS NULL OR fn.degree = ''
+       OR fn.degree IN ('0', '86') OR FIND_IN_SET(fn.degree, b.degree) > 0)
+  AND (b.pref_fieldof_study IS NULL OR b.pref_fieldof_study = ''
+       OR FIND_IN_SET(fn.field_ofstudy, b.pref_fieldof_study) > 0)
+  -- same gothram is not a match (same rule as the forward code; it is symmetric)
+  AND (CASE
+         WHEN c_n.suya_gothram_admin IS NOT NULL AND CAST(c_n.suya_gothram_admin AS CHAR) NOT IN ('', '0') THEN
+              (CAST(c_n.suya_gothram_admin AS CHAR) = '103'
+               OR c.suya_gothram_admin IS NULL OR CAST(c.suya_gothram_admin AS CHAR) = ''
+               OR CAST(c.suya_gothram_admin AS CHAR) = '334'
+               OR mgs_a.gothram_id IS NULL OR mgs_n.gothram_id IS NULL
+               OR mgs_a.gothram_id <> mgs_n.gothram_id)
+         WHEN c_n.suya_gothram IS NOT NULL AND c_n.suya_gothram <> '' THEN
+              (c.suya_gothram IS NULL OR c.suya_gothram = '' OR c.suya_gothram <> c_n.suya_gothram)
+         ELSE 1
+       END)
+ORDER BY a.ProfileId
+""".format(age=_REV_AGE_DIFF)
+
+
+def _reverse_match_ids(profile_id):
+    """Scenario 2 - NEW: existing profiles whose own partner preferences the new profile satisfies."""
+    return [r["ProfileId"] for r in _rows(_REVERSE_SQL, [profile_id])]
+
+
+def _recipient_rows(ids):
+    """Display + token info for a list of profile ids (chunked). Token is returned only for internal use."""
+    out = {}
+    for i in range(0, len(ids), _ID_CHUNK):
+        chunk = ids[i:i + _ID_CHUNK]
+        sql = (
+            "SELECT ld.ProfileId, ld.Profile_name, ld.Profile_city, ld.fcm_token, ld.status, pl.plan_name, "
+            "TIMESTAMPDIFF(YEAR, ld.Profile_dob, CURDATE()) AS age "
+            "FROM logindetails ld LEFT JOIN plan_master pl ON pl.id = ld.Plan_id "
+            "WHERE ld.ProfileId IN (%s)" % ",".join(["%s"] * len(chunk))
+        )
+        for r in _rows(sql, chunk):
+            out[r["ProfileId"]] = r
+    return out
+
+
+def _last_log_map(new_profile_id, scenario, ids):
+    """recipient_id -> latest log row (for 'already notified' + who received / who did not)."""
+    from accounts.models import CampaignMatchLog
+    last = {}
+    qs = CampaignMatchLog.objects.filter(new_profile_id=new_profile_id, scenario=scenario,
+                                         recipient_id__in=ids).order_by("id")
+    for lg in qs:
+        last[lg.recipient_id] = lg
+    return last
+
+
+def get_new_profile_matches(new_profile_id, scenario):
+    """Returns (matches, error). Option B: EVERY match is listed, with push Yes/No."""
+    me = get_new_profile(new_profile_id)
+    if not me:
+        return None, "Profile not found"
+    has_pref = _rows("SELECT 1 AS x FROM profile_partner_pref WHERE profile_id = %s LIMIT 1", [new_profile_id])
+    if scenario == 1 and not has_pref:
+        return [], "This profile has no partner preferences yet"
+
+    ids = _forward_match_ids(new_profile_id, me["Gender"]) if scenario == 1 else _reverse_match_ids(new_profile_id)
+    info = _recipient_rows(ids)
+    last = _last_log_map(new_profile_id, scenario, ids)
+
+    matches = []
+    for pid in ids:
+        r = info.get(pid)
+        if not r:
+            continue
+        has_token = normalize_token(r.get("fcm_token")) is not None
+        lg = last.get(pid)
+        matches.append({
+            "profile_id": pid,
+            "profile_name": r.get("Profile_name"),
+            "age": r.get("age"),
+            "city": r.get("Profile_city"),
+            "plan": r.get("plan_name"),
+            "has_push_token": has_token,                 # false -> grey out, cannot be ticked
+            "push": "Yes" if has_token else "No",
+            "already_notified": bool(lg and lg.status == "sent"),
+            "last_status": lg.status if lg else None,    # sent / failed / not_sent / None (never tried)
+            "last_error": lg.error if lg else None,
+            "last_sent_at": lg.created_at.isoformat() if lg and lg.created_at else None,
+        })
+    return matches, None
+
+
+def send_new_profile_push(new_profile_id, scenario, recipient_ids, message=None, title=None,
+                          sent_by=None, resend=False):
+    """Manual push to the ticked matches only. Always writes one campaign_match_logs row per person tried."""
+    from accounts.models import CampaignMatchLog
+
+    me = get_new_profile(new_profile_id)
+    if not me:
+        return None, "Profile not found"
+
+    matches, err = get_new_profile_matches(new_profile_id, scenario)
+    if err and not matches:
+        return None, err
+    allowed = {m["profile_id"]: m for m in matches}
+
+    wanted = list(dict.fromkeys(str(i).strip() for i in recipient_ids if str(i).strip()))
+    not_a_match = [p for p in wanted if p not in allowed]           # never send to anyone outside the match list
+    chosen = [p for p in wanted if p in allowed]
+    already = [p for p in chosen if allowed[p]["already_notified"]] if not resend else []
+    chosen = [p for p in chosen if p not in already]
+
+    title = (title or "").strip() or NEW_MATCH_TITLE
+    body_template = plain_text(message) or default_new_match_message(scenario, me["Gender"])
+    info = _recipient_rows(chosen)
+
+    logs, to_send = [], []                                          # to_send: (index in logs, expo message)
+    for pid in chosen:
+        row = info.get(pid) or {}
+        token = normalize_token(row.get("fcm_token"))
+        body = render_message(body_template, row)
+        ttl = render_message(title, row)
+        if not token:
+            logs.append(dict(recipient_id=pid, push_token=row.get("fcm_token"), status="not_sent",
+                             error="No push token", ticket_id=None, title=ttl, message=body))
+            continue
+        logs.append(dict(recipient_id=pid, push_token=token, status=None, error=None, ticket_id=None,
+                         title=ttl, message=body))
+        to_send.append((len(logs) - 1, {
+            "to": token, "title": ttl, "body": body, "sound": "default",
+            "data": {"type": "new_profile_match", "new_profile_id": new_profile_id, "scenario": scenario},
+        }))
+
+    for start in range(0, len(to_send), EXPO_BATCH_SIZE):
+        batch = to_send[start:start + EXPO_BATCH_SIZE]
+        results = send_expo_batch([m for _, m in batch])
+        for (idx, _), (st, e, ticket) in zip(batch, results):
+            logs[idx].update(status=st, error=e, ticket_id=ticket)
+
+    CampaignMatchLog.objects.bulk_create([
+        CampaignMatchLog(new_profile_id=new_profile_id, scenario=scenario, sent_by=sent_by, **lg)
+        for lg in logs
+    ])
+
+    def _count(s):
+        return sum(1 for lg in logs if lg["status"] == s)
+
+    return {
+        "new_profile_id": new_profile_id,
+        "scenario": scenario,
+        "selected": len(wanted),
+        "sent": _count("sent"),
+        "failed": _count("failed"),
+        "not_sent_no_token": _count("not_sent"),
+        "skipped_already_notified": already,
+        "ignored_not_in_match_list": not_a_match,
+        "results": [{"profile_id": lg["recipient_id"], "status": lg["status"], "error": lg["error"]} for lg in logs],
+    }, None
