@@ -116,6 +116,7 @@ from django.db.models import F, Value
 from django.db.models.functions import Concat
 from .models import GothramNamesSingle,Photo_request
 import pandas as pd
+from .dashboard_export import export_dashboard
 import numpy as np
 from django.db.models import OuterRef, Subquery
 from django.db.models import Exists
@@ -5495,24 +5496,40 @@ def get_bulk_action_logs(from_profile_id, to_profile_ids):
         "email":"email"
     }
 
+    entries = {}   # profile_id -> [(time, text), ...]
+
+    # normal print formats (admin_sentprofiles)
     logs = AdminPrintLogs.objects.filter(
         profile_id=from_profile_id,
         sentprofile_id__in=to_profile_ids
-    ).order_by('-updated_at') 
-
-    logs_map = {}
+    )
     for log in logs:
-        pid = log.sentprofile_id
-        if pid not in logs_map:
-            logs_map[pid] = []
-
         short_format = format_short_map.get(log.format_type, log.format_type)
         short_action = action_short_map.get(log.action_type.lower(), log.action_type)
-        # updated_at_str = log.updated_at.strftime("%Y-%m-%d")
-        updated_at_str = log.updated_at.strftime("%Y-%m-%d %H:%M:%S")
-        logs_map[pid].append(f"{short_action}-{short_format}({updated_at_str})")
+        when = log.updated_at.strftime("%Y-%m-%d %H:%M:%S")
+        entries.setdefault(log.sentprofile_id, []).append(
+            (when, f"{short_action}-{short_format}({when})"))
 
-    return {pid: ", ".join(actions) for pid, actions in logs_map.items()}
+    # Intimation (admin_intimation_logs) - stays out of the Sent tab, but shows in Action Log
+    try:
+        intimation_logs = AdminIntimationLogs.objects.filter(
+            profile_id=from_profile_id,
+            sentprofile_id__in=to_profile_ids,
+            status=1
+        )
+        for log in intimation_logs:
+            short_action = action_short_map.get((log.action_type or "").lower(), log.action_type)
+            when = log.updated_at.strftime("%Y-%m-%d %H:%M:%S")
+            entries.setdefault(log.sentprofile_id, []).append(
+                (when, f"{short_action}-intim({when})"))
+    except Exception as e:
+        print(f"[ActionLog] intimation logs error: {str(e)}")
+
+    logs_map = {}
+    for pid, items in entries.items():
+        items.sort(key=lambda x: x[0], reverse=True)   # newest first
+        logs_map[pid] = ", ".join(text for _, text in items)
+    return logs_map
 
 class Get_prof_list_match(APIView):
 
@@ -16548,36 +16565,8 @@ class ExpiredMembersReport(APIView):
                 
         if export_type in ["csv", "excel"]:
 
-            from django.db.models import Count
-
             def _d(val):
                 return val.date() if isinstance(val, datetime) else val
-
-            profile_ids = [r.get("ProfileId") for r in final_filtered if r.get("ProfileId")]
-            call_ids = [r.get("last_call_id") for r in final_filtered if r.get("last_call_id")]
-            action_ids = [r.get("last_action_id") for r in final_filtered if r.get("last_action_id")]
-
-            # Call & Service Logs popup data (Call Particulars, LAP, LAP Comments)
-            call_particulars = {
-                c["id"]: c["particulars__particulars"]
-                for c in CallLog.objects.filter(id__in=call_ids, is_deleted=0)
-                                .values("id", "particulars__particulars")
-            }
-            action_info = {
-                a["id"]: a
-                for a in ActionLog.objects.filter(id__in=action_ids, is_deleted=0)
-                                .values("id", "comments", "action_point__action_point")
-            }
-
-            # Customer Log popup data (same logic as get_action_summary, in bulk)
-            def _count_map(qs, key):
-                return {r[key]: r["c"] for r in qs.values(key).annotate(c=Count("id"))}
-
-            viewed_map = _count_map(Profile_visitors.objects.filter(profile_id__in=profile_ids, status=1), "profile_id")
-            visitors_map = _count_map(Profile_visitors.objects.filter(viewed_profile__in=profile_ids, status=1), "viewed_profile")
-            bookmark_map = _count_map(Profile_wishlists.objects.filter(profile_from__in=profile_ids, status=1), "profile_from")
-            int_sent_map = _count_map(Express_interests.objects.filter(profile_from__in=profile_ids, status=1), "profile_from")
-            int_recv_map = _count_map(Express_interests.objects.filter(profile_to__in=profile_ids, status=1), "profile_to")
 
             export_data = []
             for row in final_filtered:
@@ -16586,9 +16575,6 @@ class ExpiredMembersReport(APIView):
                     education = f"{row.get('degree_name')} / {row.get('other_degree')}"
                 else:
                     education = row.get("degree_name") or row.get("other_degree") or ""
-
-                pid = row.get("ProfileId")
-                act = action_info.get(row.get("last_action_id")) or {}
 
                 export_row = {
                     "Profile ID": row.get("ProfileId"),
@@ -16606,21 +16592,9 @@ class ExpiredMembersReport(APIView):
                     "Idle Days": row.get("idle_days"),
                     "Status": row.get("call_status"),
                     "Profile Status": row.get("profile_status"),
-                    # ---- Call & Service Logs ----
+                    # ---- Last call ----
                     "LCD": _d(row.get("last_call_date")),
                     "LCD Comments": row.get("last_call_comments"),
-                    "NCD": _d(row.get("next_call_date")),
-                    "Call Particulars": call_particulars.get(row.get("last_call_id")),
-                    "LAD": _d(row.get("last_action_date")),
-                    "LAP": act.get("action_point__action_point"),
-                    "LAP Comments": act.get("comments"),
-                    "NAD": _d(row.get("next_action_date")),
-                    # ---- Customer Log ----
-                    "Profiles Viewed": visitors_map.get(pid, 0),
-                    "Profile Visitors": viewed_map.get(pid, 0),
-                    "Bookmarks": bookmark_map.get(pid, 0),
-                    "Exp. Int Sent": int_sent_map.get(pid, 0),
-                    "Interest Received": int_recv_map.get(pid, 0),
                 }
 
                 export_data.append(export_row)
@@ -17115,63 +17089,7 @@ class NewRegistrationsDashboard(APIView):
         enrich_dashboard_rows(filtered)
 
         if export_type in ["csv", "excel"]:
-
-            export_rows = []
-
-            for row in filtered:
-                education = ""
-                if row.get("degree_name") and row.get("other_degree"):
-                    education = f"{row.get('degree_name')} / {row.get('other_degree')}"
-                else:
-                    education = row.get("degree_name") or row.get("other_degree") or ""
-
-                export_rows.append({
-                    "Profile ID": row.get("ProfileId"),
-                    "Name": row.get("Profile_name"),
-                    "Gender": row.get("Gender"),
-                    "Age": row.get("age"),
-                    "City": row.get("Profile_city"),
-                    "State": row.get("state"),
-                    "Education Details": education,
-                    "Annual Income": row.get("income"),
-                    "Family Status": row.get("family_status_name"),
-                    "Plan": row.get("plan_name"),
-                    "Status": row.get("status_name"),
-                    "Owner": row.get("owner_name"),
-                    "Registered Date": row.get("DateOfJoin"),
-                    "Last Login": row.get("Last_login_date"),
-                    "Call Status": row.get("call_status"),
-                    **_four_fields(row),
-                })
-
-            df = pd.DataFrame(export_rows)
-
-            if export_type == "csv":
-                output = StringIO()
-                df.to_csv(output, index=False)
-
-                response = HttpResponse(
-                    output.getvalue(),
-                    content_type="text/csv"
-                )
-                response["Content-Disposition"] = (
-                    'attachment; filename="new_registrations_report.csv"'
-                )
-                return response
-
-            elif export_type == "excel":
-                output = BytesIO()
-                with pd.ExcelWriter(output, engine="openpyxl") as writer:
-                    df.to_excel(writer, index=False, sheet_name="New Registrations")
-
-                response = HttpResponse(
-                    output.getvalue(),
-                    content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                )
-                response["Content-Disposition"] = (
-                    'attachment; filename="new_registrations_report.xlsx"'
-                )
-                return response
+            return export_dashboard(filtered, export_type, "new_registrations_report", "New Registrations")
 
         
         for x in base:
@@ -17581,49 +17499,11 @@ class ProspectDashboard(APIView):
         })
 
     def export_to_file(self, rows, export_type):
-        data = []
-
         for row in rows:
-            education = " / ".join(filter(None, [row.get("degree_name"), row.get("other_degree")]))
-            data.append({
-                "Profile ID": row.get("ProfileId"),
-                "Name": row.get("Profile_name"),
-                "Gender": row.get("Gender"),
-                "Age": row.get("age"),
-                "City": row.get("Profile_city"),
-                "State": row.get("state"),
-                "Education Details": education,
-                "Annual Income": row.get("income"),
-                "Family Status": row.get("family_status_name"),
-                "Plan": row.get("plan_name"),
-                "Status": row.get("status_name"),
-                "Owner": row.get("owner_name"),
-                "Registered Date": row.get("DateOfJoin"),
-                "Last Login": row.get("Last_login_date"),
-                "Call Status": row.get("call_status"),
-                **_four_fields(row),
-            })
-
-        df = pd.DataFrame(data)
-
-        if export_type == "csv":
-            output = StringIO()
-            df.to_csv(output, index=False)
-            return HttpResponse(
-                output.getvalue(),
-                content_type="text/csv",
-                headers={"Content-Disposition": 'attachment; filename="prospects.csv"'}
-            )
-
-        elif export_type == "excel":
-            output = BytesIO()
-            with pd.ExcelWriter(output, engine="openpyxl") as writer:
-                df.to_excel(writer, index=False, sheet_name="Prospects")
-            return HttpResponse(
-                output.getvalue(),
-                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                headers={"Content-Disposition": 'attachment; filename="prospects.xlsx"'}
-            )  
+            for label, key in (("Photo", "has_photo"), ("Horo", "has_horo"), ("ID", "Profile_idproof")):
+                row[label] = "No" if is_missing_file(row.get(key)) else "Yes"
+        return export_dashboard(rows, export_type, "prospects", "Prospects",
+                                extra_columns=[("Photo", "Photo"), ("Horo", "Horo"), ("ID", "ID")])
             
                  
 def month_diff(from_date, to_date):
@@ -17710,62 +17590,25 @@ class PremiumDashboard(APIView):
         enrich_dashboard_rows(filtered)
 
         if export_type in ["csv", "excel"]:
-
-            export_rows = []
-
+            today = date.today()
             for row in filtered:
-                education = ""
-                if row.get("degree_name") and row.get("other_degree"):
-                    education = f"{row.get('degree_name')} / {row.get('other_degree')}"
-                else:
-                    education = row.get("degree_name") or row.get("other_degree") or ""
+                row["age"] = row.get("age") or calculate_age(row.get("Profile_dob"))
+                for key, source in (("photo", "has_photo"), ("horo", "has_horo"), ("id_proof", "Profile_idproof")):
+                    row[key] = "No" if is_missing_file(row.get(source)) else "Yes"
+                if "idle_days" not in row:  # same rule as the Renewal report
+                    next_action = to_date_safe(row.get("next_action_date"))
+                    days = (today - next_action).days if isinstance(next_action, date) else 0
+                    row["idle_days"] = days if days > 0 else None
 
-                export_rows.append({
-                    "Profile ID": row.get("ProfileId"),
-                    "Name": row.get("Profile_name"),
-                    "Gender": row.get("Gender"),
-                    "Age": row.get("age"),
-                    "City": row.get("Profile_city"),
-                    "State": row.get("state"),
-                    "Education Details": education,
-                    "Annual Income": row.get("income"),
-                    "Family Status": row.get("family_status_name"),
-                    "Plan": row.get("plan_name"),
-                    "Owner": row.get("owner_name"),
-                    "Activation Date": row.get("latest_plan_date"),
-                    "Last Login": row.get("Last_login_date"),
-                    "Call Status": row.get("call_status"),
-                    **_four_fields(row),
-                })
-
-            df = pd.DataFrame(export_rows)
-
-            if export_type == "csv":
-                output = StringIO()
-                df.to_csv(output, index=False)
-
-                response = HttpResponse(
-                    output.getvalue(),
-                    content_type="text/csv"
-                )
-                response["Content-Disposition"] = (
-                    f'attachment; filename="Premium_Report_{date.today().isoformat()}.csv"'
-                )
-                return response
-
-            elif export_type == "excel":
-                output = BytesIO()
-                with pd.ExcelWriter(output, engine="openpyxl") as writer:
-                    df.to_excel(writer, index=False, sheet_name="Premium Report")
-
-                response = HttpResponse(
-                    output.getvalue(),
-                    content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                )
-                response["Content-Disposition"] = (
-                    f'attachment; filename="Premium_Report_{date.today().isoformat()}.xlsx"'
-                )
-                return response
+            return export_dashboard(filtered, export_type, "premium_report", "Premium Report", columns=[
+                ("Profile ID", "ProfileId"), ("Name", "Profile_name"), ("Age", "age"),
+                ("Plan", "plan_name"), ("Plan Start Date", "membership_startdate"),
+                ("Plan End Date", "membership_enddate"), ("Photo", "photo"), ("Horo", "horo"),
+                ("ID", "id_proof"), ("Owner", "owner_name"), ("Idle Days", "idle_days"),
+                ("Call Status", "call_status"), ("Profile Status", "profile_status"),
+                ("Last Login", "Last_login_date"), ("Last Call Date", "last_call_date"),
+                ("Next Call Date", "next_call_date"), ("Last Call Comments", "last_call_comments"),
+            ])
 
         
         for x in base:
@@ -17850,23 +17693,25 @@ class PremiumDashboard(APIView):
                 if 0 <= last_four <= 120:
                     exp_four_month += 1
  
-            if plan == 1:
+            if plan in (1, 14):
                 gold += 1
                 if call_days > 60 and particular == 4:
                     g_call_count += 1
                 if action_days > 60 and today_action == 11:
                     g_action_count += 1
-            elif plan == 2:
+            elif plan in (2, 15):
                 platinum += 1
-                if call_days > 45 and particular == 4:
+                # same rule as the list (SP platinum_call / platinum_action): days only
+                if call_days > 45:
                     p_call_count += 1
-                if action_days > 45 and today_action == 11:
+                if action_days > 45:
                     p_action_count += 1
-            elif plan == 3:
+            elif plan in (3, 17):
                 platinum_private +=1
-                if call_days > 30 and particular == 4:
+                # same rule as the list (SP platinum_private_call / _action): days only
+                if call_days > 30:
                     pp_call_count += 1
-                if action_days > 30 and today_action == 11:
+                if action_days > 30:
                     pp_action_count += 1
             elif plan == 16:
                 vys_delight +=1
@@ -18080,40 +17925,26 @@ class DailyWorkDashboard(APIView):
         })
 
     def export_to_file(self, rows, export_type):
-        data = []
+        # profile details that the procedure / assign list may not return
+        details = {
+            d["ProfileId"]: d
+            for d in LoginDetails.objects.filter(ProfileId__in=[r.get("ProfileId") for r in rows])
+            .values("ProfileId", "Profile_name", "DateOfJoin", "Last_login_date")
+        }
         for row in rows:
-            data.append({
-                "Profile ID": row.get("ProfileId"),
-                "Gender": row.get("Gender"),
-                "Plan": row.get("plan_name"),
-                "Membership End Date": row.get("membership_enddate"),
-                "Next Call Date": row.get("next_call_date"),
-                "Next Action Date": row.get("next_action_date"),
-                "Owner": row.get("owner_name"),
-                "Call Status": row.get("call_status"),
-                **_four_fields(row),
-            })
+            for key, value in details.get(row.get("ProfileId"), {}).items():
+                row[key] = row.get(key) or value
+            if self.request.query_params.get("countFilter") == "call_management":
+                row["dashboard_type"] = "call_management"
 
-        df = pd.DataFrame(data)
-
-        if export_type == "csv":
-            output = StringIO()
-            df.to_csv(output, index=False)
-            return HttpResponse(
-                output.getvalue(),
-                content_type="text/csv",
-                headers={"Content-Disposition": 'attachment; filename="daily_work_dashboard.csv"'}
-            )
-
-        elif export_type == "excel":
-            output = BytesIO()
-            with pd.ExcelWriter(output, engine="openpyxl") as writer:
-                df.to_excel(writer, index=False, sheet_name="DailyWork")
-            return HttpResponse(
-                output.getvalue(),
-                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                headers={"Content-Disposition": 'attachment; filename="daily_work_dashboard.xlsx"'}
-            )     
+        return export_dashboard(rows, export_type, "daily_work_dashboard", "DailyWork", columns=[
+            ("Profile ID", "ProfileId"), ("Name", "Profile_name"), ("DOJ", "DateOfJoin"),
+            ("Plan Name", "plan_name"), ("Owner", "owner_name"), ("Dashboard Type", "dashboard_type"),
+            ("NCD", "next_call_date"), ("Call Status", "call_status"),
+            ("Profile Status", "profile_status"), ("Last Login Date", "Last_login_date"),
+            ("Last Call Date", "last_call_date"), ("Next Call Date", "next_call_date"),
+            ("Last Call Comments", "last_call_comments"),
+        ])
             
 class MarriageDashboard(APIView):
 
@@ -18138,6 +17969,8 @@ class MarriageDashboard(APIView):
         order_by = safe_str(request.GET.get("order_by", "asc")).lower()
         state_filter = safe_str(request.GET.get("stateFilter", "")).lower()
         marriage_status_filter = safe_str(request.GET.get("marriageStatusFilter", "")).lower()
+        # Optional: settleThruFilter=vysyamala|others  (used with marriageStatusFilter). Not sent = nothing changes.
+        settle_thru_filter = safe_str(request.GET.get("settleThruFilter", "")).lower()
         # Optional: sort_deleted=desc|asc sorts the list by Deleted Date. Not sent = nothing changes.
         sort_deleted = safe_str(request.GET.get("sort_deleted", "")).lower()
 
@@ -18189,9 +18022,31 @@ class MarriageDashboard(APIView):
         marriage_settled_count = sum(1 for v in marriage_status_map.values() if v == 20)
         got_married_count = sum(1 for v in marriage_status_map.values() if v == 21)
 
+        # Settled Thru (Vysyamala / Others) = Admin Settle Thru first, else user-side Settle Thru.
+        # 'Select' / blank = not chosen. Each profile is counted once.
+        def _thru_group(r):
+            for key in ("admin_settled_thru", "settledthru"):
+                v = str(r.get(key) or "").strip().lower()
+                if v and v != "select":
+                    return "vysyamala" if v == "vysyamala" else "others"
+            return ""
+
+        ms_vys = ms_oth = gm_vys = gm_oth = 0
+        for r in base:
+            _st = marriage_status_map.get(r.get("ProfileId"))
+            _g = _thru_group(r)
+            if _st == 20:
+                if _g == "vysyamala": ms_vys += 1
+                elif _g == "others": ms_oth += 1
+            elif _st == 21:
+                if _g == "vysyamala": gm_vys += 1
+                elif _g == "others": gm_oth += 1
+
         if marriage_status_filter in ("marriage_settled", "got_married"):
             wanted = 20 if marriage_status_filter == "marriage_settled" else 21
             filtered = [r for r in filtered if marriage_status_map.get(r.get("ProfileId")) == wanted]
+            if settle_thru_filter in ("vysyamala", "others"):
+                filtered = [r for r in filtered if _thru_group(r) == settle_thru_filter]
 
         # State cards (by Profile_state) + Foreign Working
         STATE_CODES = {
@@ -18227,57 +18082,37 @@ class MarriageDashboard(APIView):
             filtered = dated + undated
 
         if export_type in ["csv", "excel"]:
-
-            export_rows = []
+            settled = {
+                m["profile_id"]: m
+                for m in MarriageSettleDetails.objects.filter(
+                    profile_id__in=[r.get("ProfileId") for r in filtered]
+                ).values()
+            }
             for row in filtered:
-                education = ""
-                if row.get("degree_name") and row.get("other_degree"):
-                    education = f"{row.get('degree_name')} / {row.get('other_degree')}"
-                else:
-                    education = row.get("degree_name") or row.get("other_degree") or ""
+                m = settled.get(row.get("ProfileId"), {})
+                dob = row.get("Profile_dob")
+                row["age"] = row.get("age") or (calculate_age(dob) if hasattr(dob, "year") else None)
+                row["marriage_date"] = m.get("marriage_date")
+                row["engagement_date"] = m.get("engagement_date")
+                row["groom_bride_id"] = m.get("groom_bride_vysyamala_id")
+                thru = [str(m.get(k) or "").strip() for k in ("admin_settled_thru", "settled_thru")]
+                row["marriage_settled_by"] = next((v for v in thru if v and v.lower() != "select"), "")
+                for key, source in (("marriage_photo", "marriage_photo_details"),
+                                    ("engagement_photo", "engagement_photo_details"),
+                                    ("invitation", "marriage_invitation_details")):
+                    row[key] = "No" if is_missing_file(m.get(source)) else "Yes"
 
-                export_rows.append({
-                    "Profile ID": row.get("ProfileId"),
-                    "Name": row.get("Profile_name"),
-                    "Gender": row.get("Gender"),
-                    "Age": row.get("age"),
-                    "City": row.get("Profile_city"),
-                    "State": row.get("state"),
-                    "Education": education,
-                    "Annual Income": row.get("income"),
-                    "Family Status": row.get("family_status_name"),
-                    "Plan": row.get("plan_name"),
-                    "Owner": row.get("owner_name"),
-                    "Last Login": row.get("Last_login_date"),
-                    "Call Status": row.get("call_status"),
-                    **_four_fields(row),
-                })
-
-            df = pd.DataFrame(export_rows)
-
-            if export_type == "csv":
-                output = StringIO()
-                df.to_csv(output, index=False)
-                return HttpResponse(
-                    output.getvalue(),
-                    content_type="text/csv",
-                    headers={
-                        "Content-Disposition":
-                        'attachment; filename="marriage_dashboard.csv"'
-                    }
-                )
-
-            output = BytesIO()
-            with pd.ExcelWriter(output, engine="openpyxl") as writer:
-                df.to_excel(writer, index=False)
-            return HttpResponse(
-                output.getvalue(),
-                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                headers={
-                    "Content-Disposition":
-                    'attachment; filename="marriage_dashboard.xlsx"'
-                }
-            )
+            return export_dashboard(filtered, export_type, "marriage_dashboard", "Marriage", columns=[
+                ("Profile ID", "ProfileId"), ("Deleted Date", "dh_date_time"), ("Name", "Profile_name"),
+                ("Age", "age"), ("Mode", "plan_name"), ("State", "state"), ("City", "Profile_city"),
+                ("Owner", "owner_name"), ("Marriage Date", "marriage_date"),
+                ("Engagement Date", "engagement_date"), ("Groom/Bride ID", "groom_bride_id"),
+                ("Marriage Settled Thru", "marriage_settled_by"), ("Marriage Photo", "marriage_photo"),
+                ("Engagement Photo", "engagement_photo"), ("Marriage Invitation", "invitation"),
+                ("Call Status", "call_status"), ("Profile Status", "profile_status"),
+                ("LCD (Last Call Date)", "last_call_date"), ("Last Call Comments", "last_call_comments"),
+                ("NCD (Next Call Date)", "next_call_date"),
+            ])
             
         premium = free_offer = propect = 0
         premium_tn = premium_not_tn = free_offer_tn = free_offer_not_tn = propect_tn = propect_not_tn =0
@@ -18287,7 +18122,6 @@ class MarriageDashboard(APIView):
         fop_settle_vys = fop_settle_oth = fop_both = fop_single =0
         nm_date = ne_date = nm_photo = ne_photo = 0
         mp_received = 0
-        admin_vys = admin_oth = 0   # Admin Settle Thru card
         wish_card_accept = wish_card_rejected = instagram_accept = 0
         upcoming_marriage = current_month_marriage =0
         assigned_to=0
@@ -18297,12 +18131,6 @@ class MarriageDashboard(APIView):
             state = safe_int(x.get("Profile_state"))
             marriage_date = to_date_safe(x.get("marriagedate"))
             settle = to_date_safe(x.get("settledthru"))
-            # Admin Settle Thru: Vysyamala vs everything else that was filled ('Select'/blank = not chosen)
-            _adm = str(x.get("admin_settled_thru") or "").strip().lower()
-            if _adm == "vysyamala":
-                admin_vys += 1
-            elif _adm and _adm != "select":
-                admin_oth += 1
             mr_id = to_date_safe(x.get("groombridevysysaid"))
             eng_date = to_date_safe(x.get("engagementdate"))
             marriage_photo = to_date_safe(x.get("marriagephotodetails"))
@@ -18430,12 +18258,9 @@ class MarriageDashboard(APIView):
             },
             "marriage_status_counts": {
                 "marriage_settled": marriage_settled_count,
-                "got_married": got_married_count
-            },
-            "admin_settle_thru": {
-                "total": admin_vys + admin_oth,
-                "vysyamala": admin_vys,
-                "others": admin_oth
+                "got_married": got_married_count,
+                "marriage_settled_thru": {"vysyamala": ms_vys, "others": ms_oth},
+                "got_married_thru": {"vysyamala": gm_vys, "others": gm_oth}
             },
             "state_counts": state_counts,
             "plan_counts":{
@@ -18569,62 +18394,39 @@ class DeleteDashboard(APIView):
         enrich_dashboard_rows(filtered)
 
         if export_type in ["csv", "excel"]:
-
-            export_rows = []
+            pids = [r.get("ProfileId") for r in filtered]
+            details = {
+                d["ProfileId"]: d
+                for d in LoginDetails.objects.filter(ProfileId__in=pids)
+                .values("ProfileId", "secondary_status", "DateOfJoin")
+            }
+            sub_names = dict(ProfileSubStatus.objects.values_list("id", "sub_status_name"))
+            comments = {}  # latest delete comment per profile (newest first)
+            for pid, text in (DataHistory.objects
+                              .filter(profile_id__in=pids, profile_status=4)
+                              .order_by("-date_time")
+                              .values_list("profile_id", "delete_others")):
+                if text:
+                    comments.setdefault(pid, text)
             for row in filtered:
-                education = ""
-                if row.get("degree_name") and row.get("other_degree"):
-                    education = f"{row['degree_name']} / {row['other_degree']}"
-                else:
-                    education = row.get("degree_name") or row.get("other_degree") or ""
+                d = details.get(row.get("ProfileId"), {})
+                row["DateOfJoin"] = row.get("DateOfJoin") or d.get("DateOfJoin")
+                row["secondary_name"] = sub_names.get(d.get("secondary_status"))
+                row["secondary_comments"] = comments.get(row.get("ProfileId"))
 
-                export_rows.append({
-                    "Profile ID": row.get("ProfileId"),
-                    "Name": row.get("Profile_name"),
-                    "Gender": row.get("Gender"),
-                    "Age": row.get("age"),
-                    "City": row.get("Profile_city"),
-                    "State": row.get("state"),
-                    "Education": education,
-                    "Annual Income": row.get("income"),
-                    "Family Status": row.get("family_status_name"),
-                    "Plan": row.get("plan_name"),
-                    "Owner": row.get("owner_name"),
-                    "Last Login": row.get("Last_login_date"),
-                    "Deleted On": row.get("dh_date_time"),
-                    "Call Status": row.get("call_status"),
-                    **_four_fields(row),
-                })
-
-            df = pd.DataFrame(export_rows)
-
-            if export_type == "csv":
-                output = StringIO()
-                df.to_csv(output, index=False)
-                return HttpResponse(
-                    output.getvalue(),
-                    content_type="text/csv",
-                    headers={
-                        "Content-Disposition":
-                        'attachment; filename="delete_dashboard.csv"'
-                    }
-                )
-
-            output = BytesIO()
-            with pd.ExcelWriter(output, engine="openpyxl") as writer:
-                df.to_excel(writer, index=False)
-
-            return HttpResponse(
-                output.getvalue(),
-                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                headers={
-                    "Content-Disposition":
-                    'attachment; filename="delete_dashboard.xlsx"'
-                }
-            )
+            return export_dashboard(filtered, export_type, "delete_dashboard", "Delete", columns=[
+                ("Profile ID", "ProfileId"), ("Name", "Profile_name"), ("City", "Profile_city"),
+                ("State", "state"), ("Plan", "plan_name"), ("Delete Date", "dh_date_time"),
+                ("Creation Date", "DateOfJoin"), ("Owner", "owner_name"),
+                ("Call Status", "call_status"), ("Profile Status", "profile_status"),
+                ("Last Call Comments", "last_call_comments"), ("Next Call Date", "next_call_date"),
+                ("Last Call Date", "last_call_date"), ("Secondary Delete Status", "secondary_name"),
+                ("Secondary Delete Status Comments", "secondary_comments"),
+            ])
             
         tn=non_tn=0
         premium = pre_tn = pre_non_tn =0
+        no_plan = no_plan_tn = no_plan_non_tn = 0   # Unassigned Plans: no card plan found
         free =free_tn =free_non_tn =0
         offer =offer_tn =offer_non_tn =0
         prospect =prospect_tn =prospect_non_tn =0
@@ -18633,7 +18435,8 @@ class DeleteDashboard(APIView):
         
         for x in base:
             state = safe_int(x.get("Profile_state"))
-            plan = safe_int(x.get("Plan_id"))
+            # card_plan = current plan if it has a card, else old plan (Date History / payments). Falls back to Plan_id if SP is old.
+            plan = safe_int(x.get("card_plan", x.get("Plan_id")))
             delete_date = to_date_safe(x.get("dh_date_time"))
             sub_id = safe_int(x.get("sub_status_id"))
             if delete_date:
@@ -18652,7 +18455,7 @@ class DeleteDashboard(APIView):
                 tn += 1
             else:
                 non_tn += 1
-            if plan in [1,2,3,16]:
+            if plan in [1,2,3,4,14,15,16,17]:
                 premium +=1
                 if state == 2:
                     pre_tn += 1
@@ -18676,6 +18479,12 @@ class DeleteDashboard(APIView):
                     prospect_tn += 1
                 else:
                     prospect_non_tn += 1
+            else:
+                no_plan += 1
+                if state == 2:
+                    no_plan_tn += 1
+                else:
+                    no_plan_non_tn += 1
 
         return Response({
             "status": True,
@@ -18706,9 +18515,15 @@ class DeleteDashboard(APIView):
                     "total":prospect,
                     "tn":prospect_tn,
                     "non_tn":prospect_non_tn
+                    },
+                "unassigned": {
+                    "total":no_plan,
+                    "tn":no_plan_tn,
+                    "non_tn":no_plan_non_tn
                     }
             },
             
+            "no_plan_found": no_plan,
             "other_status_counts": {
                 "pending": pending,
                 "hidden": hidden,
@@ -24706,8 +24521,6 @@ class NewProfileSend(APIView):
 # ---------------- END New Profile Matches ----------------
 # =================== END PUSH NOTIFICATION CAMPAIGNS ===================
 
-
-
 @require_http_methods(["GET"])
 def banner_details(request):
     data = {
@@ -24718,5 +24531,6 @@ def banner_details(request):
         "url_status": True,
         "web_url":"https://vysyamala.com/Event/GodhaKalyanam"
     }
-
+ 
     return JsonResponse(data, status=200)
+ 
