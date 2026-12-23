@@ -1927,6 +1927,20 @@ class Get_profiledata_Matching(models.Model):
                         if action_type != "all":
                             query_params.append(action_type)
 
+                    elif status == "intimation_pending":
+                        # New "Intimation List": approved profiles that have NOT been sent an Intimation yet
+                        # (Intimation is saved in admin_intimation_logs, so this does not touch Sent/Unsent)
+                        base_query += " AND a.Status = 1 "
+                        base_query += """
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM admin_intimation_logs il
+                            WHERE il.profile_id = %s
+                            AND il.sentprofile_id = a.ProfileId
+                            AND il.status = '1'
+                        )"""
+                        query_params.append(profile_id)
+
                     elif status == "sent":
                         # print('status is sent')
                         base_query += " AND a.Status != 0 " #Shows the deleted profiles also if it is already sent but deleted later

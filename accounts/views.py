@@ -18022,30 +18022,38 @@ class MarriageDashboard(APIView):
         marriage_settled_count = sum(1 for v in marriage_status_map.values() if v == 20)
         got_married_count = sum(1 for v in marriage_status_map.values() if v == 21)
 
-        # Settled Thru (Vysyamala / Others) = Admin Settle Thru first, else user-side Settle Thru.
-        # 'Select' / blank = not chosen. Each profile is counted once.
+        # Settled Thru (Vysyamala / Others / Unassigned). Each profile is counted once, first match wins:
+        #   1) Admin Settle Thru   2) user-side Settle Thru   3) Plan Status on the profile (plan 18,20 = Vysyamala / 19,21 = Others)
+        # 'Select' / blank = not chosen. Nothing found = unassigned.
         def _thru_group(r):
             for key in ("admin_settled_thru", "settledthru"):
                 v = str(r.get(key) or "").strip().lower()
                 if v and v != "select":
                     return "vysyamala" if v == "vysyamala" else "others"
-            return ""
+            _pid = safe_int(r.get("Plan_id"))
+            if _pid in (18, 20):
+                return "vysyamala"
+            if _pid in (19, 21):
+                return "others"
+            return "unassigned"
 
-        ms_vys = ms_oth = gm_vys = gm_oth = 0
+        ms_vys = ms_oth = ms_un = gm_vys = gm_oth = gm_un = 0
         for r in base:
             _st = marriage_status_map.get(r.get("ProfileId"))
             _g = _thru_group(r)
             if _st == 20:
                 if _g == "vysyamala": ms_vys += 1
                 elif _g == "others": ms_oth += 1
+                else: ms_un += 1
             elif _st == 21:
                 if _g == "vysyamala": gm_vys += 1
                 elif _g == "others": gm_oth += 1
+                else: gm_un += 1
 
         if marriage_status_filter in ("marriage_settled", "got_married"):
             wanted = 20 if marriage_status_filter == "marriage_settled" else 21
             filtered = [r for r in filtered if marriage_status_map.get(r.get("ProfileId")) == wanted]
-            if settle_thru_filter in ("vysyamala", "others"):
+            if settle_thru_filter in ("vysyamala", "others", "unassigned"):
                 filtered = [r for r in filtered if _thru_group(r) == settle_thru_filter]
 
         # State cards (by Profile_state) + Foreign Working
@@ -18259,8 +18267,8 @@ class MarriageDashboard(APIView):
             "marriage_status_counts": {
                 "marriage_settled": marriage_settled_count,
                 "got_married": got_married_count,
-                "marriage_settled_thru": {"vysyamala": ms_vys, "others": ms_oth},
-                "got_married_thru": {"vysyamala": gm_vys, "others": gm_oth}
+                "marriage_settled_thru": {"vysyamala": ms_vys, "others": ms_oth, "unassigned": ms_un},
+                "got_married_thru": {"vysyamala": gm_vys, "others": gm_oth, "unassigned": gm_un}
             },
             "state_counts": state_counts,
             "plan_counts":{
@@ -24533,4 +24541,3 @@ def banner_details(request):
     }
  
     return JsonResponse(data, status=200)
- 
