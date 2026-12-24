@@ -17853,6 +17853,7 @@ def get_call_management_assigned(owner_id):
                ld.Profile_name, ld.Gender, ld.Plan_id, pl.plan_name, ld.status,
                ld.Owner_id, mo.username AS owner_name,
                al.assigned_date, al.assigning_date, al.next_call_date,
+               al.next_call_date AS assign_next_call_date,
                al.assigned_to, al.assigned_by, ub.username AS assigned_by_name,
                al.notes AS assign_notes
         FROM assign_logs al
@@ -17878,6 +17879,14 @@ def get_call_management_assigned(owner_id):
         return dictfetchall(cur)
 
 
+def _cm_assigned_on(row):
+    """Day a Call Management task was assigned: Assigning Date, else the day of assigned_date."""
+    v = row.get("assigning_date") or row.get("assigned_date")
+    if isinstance(v, datetime):
+        return v.date()
+    return v if isinstance(v, date) else None
+
+
 class DailyWorkDashboard(APIView):
 
     def get(self, request):
@@ -17885,7 +17894,8 @@ class DailyWorkDashboard(APIView):
         count_filter = safe_str(request.GET.get("countFilter", ""))
         export_type = safe_str(request.GET.get("export", "")).lower()
 
-        is_cm = count_filter == "call_management"
+        # call_management = all assigned, call_management_today = only tasks assigned today
+        is_cm = count_filter in ("call_management", "call_management_today")
 
         with connection.cursor() as cursor:
             cursor.callproc("GetDailyWorkDashboard", [owner_id, "" if is_cm else count_filter])
@@ -17902,11 +17912,14 @@ class DailyWorkDashboard(APIView):
         cm_counts = {
             "dashboard_type": "call_management",
             "total_assigned": len(cm_rows),
+            "todays_assigned": sum(1 for r in cm_rows if _cm_assigned_on(r) == today),
             "todays_work": sum(1 for r in cm_rows if r["next_call_date"] == today),
             "pending_work": sum(1 for r in cm_rows if r["next_call_date"] and r["next_call_date"] < today),
         }
         if is_cm:
             filtered_profiles = cm_rows
+            if count_filter == "call_management_today":
+                filtered_profiles = [r for r in cm_rows if _cm_assigned_on(r) == today]
 
         enrich_dashboard_rows(filtered_profiles)
 
@@ -17934,7 +17947,7 @@ class DailyWorkDashboard(APIView):
         for row in rows:
             for key, value in details.get(row.get("ProfileId"), {}).items():
                 row[key] = row.get(key) or value
-            if self.request.query_params.get("countFilter") == "call_management":
+            if self.request.query_params.get("countFilter") in ("call_management", "call_management_today"):
                 row["dashboard_type"] = "call_management"
 
         return export_dashboard(rows, export_type, "daily_work_dashboard", "DailyWork", columns=[
