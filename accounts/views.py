@@ -16379,6 +16379,16 @@ def _four_fields(row):
     }
 
 
+# Renewal Dashboard "Others": latest call status is Incomplete, Complete or In Process
+# (Hot, Warm, Cold and Not Interested have their own cards).
+RENEWAL_OTHER_STATUSES = {"incomplete", "complete", "completed", "inprocess"}
+
+
+def is_renewal_other(row):
+    name = str(row.get("call_status") or "").lower()
+    return "".join(ch for ch in name if ch.isalnum()) in RENEWAL_OTHER_STATUSES
+
+
 class ExpiredMembersReport(APIView):
 
     def get(self, request, *args, **kwargs):
@@ -16452,7 +16462,7 @@ class ExpiredMembersReport(APIView):
                 family_filter,
                 login_filter,
                 expiring_filter,
-                call_status_filter,
+                "" if call_status_filter == "others" else call_status_filter,  # "others" is filtered below
                 idle_days_filter,
                 from_date,
                 to_date,
@@ -16499,6 +16509,9 @@ class ExpiredMembersReport(APIView):
                 row["idle_days"] = None
 
             include = True
+            if call_status_filter == "others" and not is_renewal_other(row):
+                include = False
+
             if action_filter:
                 today = date.today()
 
@@ -16624,6 +16637,7 @@ class ExpiredMembersReport(APIView):
         today_login = yesterday_login = 0
         expired_count = expiring_count = 0
         hot = warm = cold = not_interested = 0
+        others_status = 0
         idle_45_count = idle_90_count = 0
         today_work_count = pending_work_count = 0
         today_task_count = pending_task_count = 0
@@ -16679,6 +16693,9 @@ class ExpiredMembersReport(APIView):
                     expiring_count += 1
                 elif mem_end < today:
                     expired_count += 1
+
+            if is_renewal_other(item):
+                others_status += 1
 
             call_st = item.get("last_call_status")
             try:
@@ -16742,7 +16759,8 @@ class ExpiredMembersReport(APIView):
                 "hot": hot,
                 "warm": warm,
                 "cold": cold,
-                "not_interested": not_interested
+                "not_interested": not_interested,
+                "others": others_status
             },
             "last_action_counts": {
                 "over_45_days": idle_45_count,
@@ -17959,6 +17977,10 @@ class DailyWorkDashboard(APIView):
             ("Last Call Comments", "last_call_comments"),
         ])
             
+# Plans counted in the Premium card (Gold, Platinum, Platinum Private, Diamond, Plus plans, Delight)
+PREMIUM_PLANS = [1, 2, 3, 4, 14, 15, 16, 17]
+
+
 class MarriageDashboard(APIView):
 
     def get(self, request):
@@ -18141,14 +18163,19 @@ class MarriageDashboard(APIView):
         today_task = pending_task = 0
         pre_settle_vys = pre_settle_oth = pre_both = pre_single =0
         fop_settle_vys = fop_settle_oth = fop_both = fop_single =0
+        pre_un = fop_un = 0
         nm_date = ne_date = nm_photo = ne_photo = 0
         mp_received = 0
         wish_card_accept = wish_card_rejected = instagram_accept = 0
         upcoming_marriage = current_month_marriage =0
         assigned_to=0
 
+        unassigned = unassigned_tn = unassigned_not_tn = 0
         for x in base:
-            plan = safe_int(x.get("Plan_id"))
+            # card_plan = current plan if it has a card, else the OLD plan (Date History / payments).
+            # Married profiles get plan Others/Vysyamala, so the current plan alone would miss them.
+            # Falls back to Plan_id if the SP is old.
+            plan = safe_int(x.get("card_plan", x.get("Plan_id")))
             state = safe_int(x.get("Profile_state"))
             marriage_date = to_date_safe(x.get("marriagedate"))
             settle = to_date_safe(x.get("settledthru"))
@@ -18182,24 +18209,23 @@ class MarriageDashboard(APIView):
             else:
                 nm_photo +=1
                             
-            if settle:
-                if settle.lower()=="vysyamala":
-                    if plan in [1,2,3,16]:
-                        pre_settle_vys += 1
-                    elif plan in [7,8,9]:
-                        fop_settle_vys += 1
-                else:
-                    if plan in [1,2,3,16]:
-                        pre_settle_oth += 1
-                    elif plan in [7,8,9]:
-                        fop_settle_oth += 1        
+            # Same rule as the Marriage Settled cards: Admin Settle Thru, then Settle Thru, then plan.
+            thru = _thru_group(x)
+            if plan in PREMIUM_PLANS:
+                if thru == "vysyamala": pre_settle_vys += 1
+                elif thru == "others": pre_settle_oth += 1
+                else: pre_un += 1
+            elif plan in [7,8,9]:
+                if thru == "vysyamala": fop_settle_vys += 1
+                elif thru == "others": fop_settle_oth += 1
+                else: fop_un += 1
             if mr_id:
-                if plan in [1,2,3,16]:
+                if plan in PREMIUM_PLANS:
                     pre_both += 1
                 elif plan in [7,8,9]:
                     fop_both += 1
             else:
-                if plan in [1,2,3,16]:
+                if plan in PREMIUM_PLANS:
                     pre_single += 1
                 elif plan in [7,8,9]:
                     fop_single += 1
@@ -18212,7 +18238,7 @@ class MarriageDashboard(APIView):
                 if marriage_date >= today:
                     upcoming_marriage +=1
                     
-            if plan in [1, 2, 3, 16]:
+            if plan in PREMIUM_PLANS:
                 premium += 1
                 if state == 2:
                     premium_tn += 1
@@ -18230,6 +18256,13 @@ class MarriageDashboard(APIView):
                     propect_tn += 1
                 else:
                     propect_not_tn += 1
+            else:
+                # no old plan found anywhere -> own card, so the cards always add up to the Total
+                unassigned += 1
+                if state == 2:
+                    unassigned_tn += 1
+                else:
+                    unassigned_not_tn += 1
 
 
             next_call = to_date_safe(x.get("next_call_date"))
@@ -18254,12 +18287,14 @@ class MarriageDashboard(APIView):
             "pre_settlement": {
                 "vysyamala": pre_settle_vys,
                 "others": pre_settle_oth,
+                "unassigned": pre_un,
                 "both": pre_both,
                 "single": pre_single
             },
             "free_offer_settlement": {
                 "vysyamala": fop_settle_vys,
-                "others": fop_settle_oth,   
+                "others": fop_settle_oth,
+                "unassigned": fop_un,
                 "both": fop_both,
                 "single": fop_single
             },
@@ -18299,6 +18334,11 @@ class MarriageDashboard(APIView):
                     "total":propect,
                     "tn":propect_tn,
                     "non-tn":propect_not_tn
+                },
+                "unassigned":{
+                    "total":unassigned,
+                    "tn":unassigned_tn,
+                    "non-tn":unassigned_not_tn
                 }
                 },
             
@@ -23904,7 +23944,10 @@ class ExpiredMembersReportV2(APIView):
                         include = False
 
             # Call status filter
-            if include and call_status_filter:
+            if include and call_status_filter == "others":
+                if not is_renewal_other(row):
+                    include = False
+            elif include and call_status_filter:
                 status_map = {"hot": 1, "warm": 2, "cold": 3, "not_interested": 4}
                 if row.get("last_call_status") != status_map.get(call_status_filter):
                     include = False
@@ -24017,6 +24060,7 @@ class ExpiredMembersReportV2(APIView):
                 family_status_counts[fs] = family_status_counts.get(fs, 0) + 1
 
         call_status_counts = {"hot": 0, "warm": 0, "cold": 0, "not_interested": 0}
+        call_status_counts["others"] = sum(1 for r in final_filtered if is_renewal_other(r))
         status_map_rev = {1: "hot", 2: "warm", 3: "cold", 4: "not_interested"}
         for r in final_filtered:
             cs = status_map_rev.get(r.get("last_call_status"))
