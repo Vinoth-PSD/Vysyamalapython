@@ -648,7 +648,14 @@ class MatchingStarPartner(models.Model):
         managed = False  # This tells Django not to handle database table creation/migration for this model
         db_table = 'matching_stars_partner'  # Name of the table in your database
 
-    def get_matching_stars(birth_rasi_id, birth_star_id, gender):
+    def get_matching_stars(birth_rasi_id, birth_star_id, gender, profile_state=None):
+        # profile_state None -> old output (plain `star` column).
+        # Given -> first name of the profile's own state language (Telangana Telugu, Karnataka Kannada, else Tamil).
+        from .star_language import star_language
+        if profile_state is None:
+            star_col = 'sd.star'
+        else:
+            star_col = "COALESCE(NULLIF(SUBSTRING_INDEX(sd.%s_series, '/', 1), ''), sd.star)" % star_language(profile_state)
         query = '''
         SELECT 
             sp.id,
@@ -657,7 +664,7 @@ class MatchingStarPartner(models.Model):
             sp.dest_rasi_id,
             sp.dest_star_id,
             sp.match_count,
-            sd.star as matching_starname, 
+            {star_col} as matching_starname, 
             rd.name as matching_rasiname,  
             GROUP_CONCAT(pn.protham_name) AS protham_names 
         FROM 
@@ -673,7 +680,7 @@ class MatchingStarPartner(models.Model):
             AND sp.source_star_id = %s AND sp.source_rasi_id = %s 
         GROUP BY 
             sp.id, sp.gender, sp.source_star_id
-        '''
+        '''.replace('{star_col}', star_col)
         with connection.cursor() as cursor:
             cursor.execute(query, [gender, birth_star_id , birth_rasi_id])
             columns = [col[0] for col in cursor.description]

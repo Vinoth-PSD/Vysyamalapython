@@ -110,6 +110,35 @@ imgconfig = imgkit.config(wkhtmltoimage=WKIMG)
 
 
 
+
+# ---- Birth star language follows the LOGGED-IN user's profile state ----
+# Telangana -> Telugu, Karnataka -> Kannada, others -> Tamil (first name of the series).
+# If the logged-in state is unknown, the old plain `star` text is kept (no change in behaviour).
+from .star_language import star_language as _star_language
+
+
+def star_names_for_state(viewer_state):
+    """{star_id: first name} in the language of the logged-in profile's state (cached 1 day)."""
+    lang = _star_language(viewer_state)
+    key = f"star_names_{lang}"
+    mapping = cache.get(key)
+    if mapping is None:
+        mapping = {}
+        for b in models.Birthstar.objects.all():
+            first = (getattr(b, f"{lang}_series", "") or "").split("/")[0].strip()
+            mapping[str(b.id)] = first or b.star
+        cache.set(key, mapping, 86400)
+    return mapping
+
+
+def star_for_viewer(viewer_state, star_id, fallback=None):
+    if viewer_state is None or star_id in (None, ""):
+        return fallback
+    try:
+        return star_names_for_state(viewer_state).get(str(star_id)) or fallback
+    except Exception:
+        return fallback
+
 class LoginView(APIView):
     # authentication_classes = []
     # permission_classes = []
@@ -1404,10 +1433,19 @@ class Get_Birth_Star(APIView):
     def post(self, request, *args, **kwargs):
         data = json.loads(request.body)
         state_id = data.get('state_id')
+        profile_id = data.get('profile_id')
         try:
+            # New: with a profile_id the star language follows that profile's own state
+            # (Telangana -> Telugu first, Karnataka -> Kannada first, others -> Tamil first).
+            # Without a profile_id (or an unknown one) the old state_id rule is used as before.
+            profile_state = None
+            if profile_id:
+                found = models.Registration1.objects.filter(ProfileId=profile_id).values_list('Profile_state', flat=True).first()
+                if found is not None:
+                    profile_state = str(found).strip()
             # birth_star =  models.Birthstar.objects.order_by('star')
             birth_star = models.Birthstar.objects.filter(is_deleted=0).order_by('star')
-            serializer =serializers.CustomBirthStarSerializer(birth_star, many=True,  context={'state_id': state_id})
+            serializer =serializers.CustomBirthStarSerializer(birth_star, many=True,  context={'state_id': state_id, 'profile_state': profile_state})
             
             data_dict = {i + 1: item for i, item in enumerate(serializer.data)}
 
@@ -1533,7 +1571,14 @@ class Get_Matchstr_Pref(APIView):
             birth_star_id = input_serializer.validated_data['birth_star_id']
             gender = input_serializer.validated_data['gender']
             birth_rasi_id = input_serializer.validated_data['birth_rasi_id']
-            data = models.MatchingStarPartner.get_matching_stars(birth_rasi_id,birth_star_id,gender)
+            # New: with a profile_id the star names follow that profile's own state language
+            profile_state = None
+            _pid = input_serializer.validated_data.get('profile_id')
+            if _pid:
+                _found = models.Registration1.objects.filter(ProfileId=_pid).values_list('Profile_state', flat=True).first()
+                if _found is not None:
+                    profile_state = str(_found).strip()
+            data = models.MatchingStarPartner.get_matching_stars(birth_rasi_id,birth_star_id,gender,profile_state)
             output_serializer = serializers.MatchingStarSerializer(data, many=True)
 
             grouped_data = defaultdict(list)
@@ -3310,7 +3355,7 @@ class My_intrests_list(APIView):
                             "myint_verified":detail.get("Profile_verified"),
                             # "myint_height":detail.get("Profile_height"),
                             "myint_height": get_height_info(detail.get("Profile_height")),
-                            "myint_star":detail.get("star_name"),
+                            "myint_star":star_for_viewer(profile_data.Profile_state, detail.get("birthstar_name"), detail.get("star_name")),
                             "myint_profession":getprofession(detail.get("profession")),
                             "myint_city":detail.get("Profile_city"),
                             "myint_degree":degree(detail.get("degree") if isinstance(detail, dict) else None,detail.get("other_degree") if isinstance(detail, dict) else None),
@@ -3477,7 +3522,7 @@ class Get_mutual_intrests(APIView):
                             "mutint_verified": detail.get("Profile_verified"),
                             # "mutint_height": detail.get("Profile_height"),
                             "mutint_height": get_height_info(detail.get("Profile_height")),
-                            "mutint_star": detail.get("star_name"),
+                            "mutint_star": star_for_viewer(profile_data.Profile_state, detail.get("birthstar_name"), detail.get("star_name")),
                             "mutint_profession": getprofession(detail.get("profession")),
                             "mutint_city": detail.get("Profile_city"),
                             "mutint_degree": get_degree(detail.get("ug_degeree")),
@@ -3680,7 +3725,7 @@ class Get_profile_wishlist(APIView):
                             "wishlist_verified":detail.get("Profile_verified"),
                             # "wishlist_height":detail.get("Profile_height"),
                             "wishlist_height": get_height_info(detail.get("Profile_height")),
-                            "wishlist_star":detail.get("star_name"),
+                            "wishlist_star":star_for_viewer(profile_data.Profile_state, detail.get("birthstar_name"), detail.get("star_name")),
                             "wishlist_profession":getprofession(detail.get("profession")),
                             "wishlist_degree":degree(detail.get("degree") if isinstance(detail, dict) else None,detail.get("other_degree") if isinstance(detail, dict) else None),
                             "wishlist_city":get_city_name(detail.get("Profile_city")),
@@ -3854,7 +3899,7 @@ class My_profile_visit(APIView):
                             "viwed_verified":detail.get("Profile_verified"),
                             # "viwed_height":detail.get("Profile_height"),
                             "viwed_height": get_height_info(detail.get("Profile_height")),
-                            "viwed_star":detail.get("star_name"),
+                            "viwed_star":star_for_viewer(profile_data.Profile_state, detail.get("birthstar_name"), detail.get("star_name")),
                             "viwed_profession":getprofession(detail.get("profession")),
                             "viwed_city":detail.get("Profile_city"),
                             "viwed_degree":degree(detail.get("degree") if isinstance(detail, dict) else None,detail.get("other_degree") if isinstance(detail, dict) else None),
@@ -4116,7 +4161,7 @@ class My_viewed_profiles(APIView):
                             "visited_verified": detail.get("Profile_verified"),
                             # "visited_height": detail.get("Profile_height"),
                             "visited_height": get_height_info(detail.get("Profile_height")),
-                            "visited_star": detail.get("star_name"),
+                            "visited_star": star_for_viewer(profile_data.Profile_state, detail.get("birthstar_name"), detail.get("star_name")),
                             "visited_profession": getprofession(detail.get("profession")),
                             "visited_city": detail.get("Profile_city"),
                             "visited_degree": degree(
@@ -4326,7 +4371,7 @@ class Get_personal_notes(APIView):
                             "notes_verified":detail.get("Profile_verified"),  # Get datetime from the mapping
                             # "notes_height":detail.get("Profile_height"),
                             "notes_height": get_height_info(detail.get("Profile_height")),
-                            "notes_star":detail.get("star_name"),
+                            "notes_star":star_for_viewer(profile_data.Profile_state, detail.get("birthstar_name"), detail.get("star_name")),
                             "notes_profession":getprofession(detail.get("profession")),
                             "notes_city":detail.get("Profile_city"),
                             "notes_degree":get_degree(detail.get("ug_degeree")),
@@ -5263,7 +5308,7 @@ class Get_prof_list_match(APIView):
                         "height": get_height_info(detail.get("Profile_height")),
                         "weight": detail.get("weight"),
                         "degree": degree(detail.get("degree") if isinstance(detail, dict) else None,detail.get('other_degree') if isinstance(detail, dict) else None),
-                        "star": detail.get("star"),
+                        "star": star_for_viewer(profile_data.Profile_state, detail.get("birthstar_name"), detail.get("star")),
                         "profession": getprofession(detail.get("profession")),
                         "location": detail.get("Profile_city"),
                         "photo_protection": detail.get("Photo_protection"),
@@ -5571,7 +5616,7 @@ class Get_profile_det_match_old(APIView):
                             "age": calculate_age(profile_details[0]['Profile_dob']),
                             "weight": profile_details[0]['weight'],
                             "height": profile_details[0]['Profile_height'],
-                            "star":  profile_details[0]['star_name'],
+                            "star":  star_for_viewer(models.Registration1.objects.filter(ProfileId=profile_id).values_list('Profile_state', flat=True).first(), profile_details[0]['birthstar_name'], profile_details[0]['star_name']),
                             "profession": Profile_profession,
                             "education": Profile_high_edu +' '+Profile_field_study,
                             "about": profile_details[0]['about_self'],
@@ -5639,7 +5684,7 @@ class Get_profile_det_match_old(APIView):
                             "annual_income": annual_income_name,
                             "gross_annual_income": profile_details[0]['actual_income'],
                             # "place_of_stay": profile_details[0]['Profile_city'],
-                            "place_of_stay":get_place_of_work(profile_details),
+                            "place_of_stay":get_place_of_work(profile_details[0]),
                         },
                         "family_details": {
                             "about_family": profile_details[0]['about_family'],
@@ -5658,7 +5703,7 @@ class Get_profile_det_match_old(APIView):
                         },
                         "horoscope_details": {
                             "rasi": profile_rasi_name,
-                            "star_name": profile_star_name,
+                            "star_name": star_for_viewer(models.Registration1.objects.filter(ProfileId=profile_id).values_list('Profile_state', flat=True).first(), profile_details[0]['birthstar_name'], profile_star_name),
                             "lagnam": lagnam_didi_name,
                             "nallikai": profile_details[0]['nalikai'],
                             "didi": profile_details[0]['didi'],
@@ -5948,7 +5993,7 @@ class Get_profile_det_matchv2(APIView):
         response_data = {
             "encrypted_profile_id":signing.dumps(user_profile_id),
             "My_profile_id":signing.dumps(profile_id),
-            "basic_details": self._prepare_basic_details_full(my_profile, user_profile, permissions),
+            "basic_details": self._prepare_basic_details_full(my_profile, user_profile, permissions, from_profile.Profile_state),
             "photo_protection": user_profile['Photo_protection'],
             "photo_request": self._get_photo_request_status(user_profile),
             "user_images": self._get_profile_images(
@@ -5960,7 +6005,7 @@ class Get_profile_det_matchv2(APIView):
             "personal_details": self._prepare_personal_details_full(user_profile),
             "education_details": self._prepare_education_details_full(user_profile),
             "family_details": self._prepare_family_details_full(user_profile),
-            "horoscope_details": self._prepare_horoscope_details_full(user_profile, permissions['horoscope_grid'])
+            "horoscope_details": self._prepare_horoscope_details_full(user_profile, permissions['horoscope_grid'], from_profile.Profile_state)
         }
 
         # 6. Add Contact Details if Permitted
@@ -5971,7 +6016,7 @@ class Get_profile_det_matchv2(APIView):
         return JsonResponse(response_data, status=status.HTTP_200_OK)
 
     # Full Detail Preparation Helpers (Maintaining Original Structure)
-    def _prepare_basic_details_full(self, my_profile, user_profile, permissions):
+    def _prepare_basic_details_full(self, my_profile, user_profile, permissions, viewer_state=None):
         """Maintains all original basic_details fields"""
         return {
             "profile_id": user_profile['ProfileId'],
@@ -5980,7 +6025,7 @@ class Get_profile_det_matchv2(APIView):
             "weight": user_profile.get('weight', '0'),
             # "height": user_profile['Profile_height'],
             "height": get_height_info(user_profile['Profile_height']),
-            "star": user_profile['star_name'],
+            "star": star_for_viewer(viewer_state, user_profile['birthstar_name'], user_profile['star_name']),
             "padham":user_profile['padham'],
             "profession": self._get_profession_name(user_profile.get('profession')),
             "education": f"{self._get_education_level(user_profile.get('highest_education'))} {self._get_field_of_study(user_profile.get('field_ofstudy'))}".strip(),
@@ -6074,11 +6119,11 @@ class Get_profile_det_matchv2(APIView):
             "mother_alive": profile_data.get('mother_alive'),
         }
 
-    def _prepare_horoscope_details_full(self, profile_data, horoscope_permission):
+    def _prepare_horoscope_details_full(self, profile_data, horoscope_permission, viewer_state=None):
         """Maintains all original horoscope_details fields"""
         details = {
             "rasi": get_primary_sign(self._get_rasi_name(profile_data.get('birth_rasi_name'))),
-            "star_name": self._get_star_name(profile_data.get('birthstar_name')),
+            "star_name": star_for_viewer(viewer_state, profile_data.get('birthstar_name'), self._get_star_name(profile_data.get('birthstar_name'))),
             "lagnam": get_primary_sign(self._get_lagnam_didi(profile_data.get('lagnam_didi'))),
             "nallikai": profile_data.get('nalikai', ''),
             "didi": profile_data.get('didi', ''),
@@ -6900,7 +6945,7 @@ class Get_photo_request_list(APIView):
                             "req_verified":detail.get('Profile_verified'),
                             # "req_height":detail.get("Profile_height"),
                             "req_height": get_height_info(detail.get("Profile_height")),
-                            "req_star":detail.get("star_name"),
+                            "req_star":star_for_viewer(profile_data.Profile_state, detail.get("birthstar_name"), detail.get("star_name")),
                             "req_profession":getprofession(detail.get("profession")),
                             "req_city":detail.get("Profile_city"),
                             "req_degree":degree(detail.get("degree") if isinstance(detail, dict) else None,detail.get("other_degree") if isinstance(detail, dict) else None),
@@ -8322,7 +8367,7 @@ class GetMyProfilePersonal(APIView):
                 "profile_completion":int(result_percen['completion_percentage']),
                 "empty_fields":result_percen['empty_fields'],
                 "profile_id":registration_serializer.data.get("ProfileId"),
-                "star":birth_starname,
+                "star":star_for_viewer(registration.Profile_state, birth_star, birth_starname),
                 "padham":horoscope_serializer.data.get('padham'),
                 # "gothram":registration_serializer.data.get("Profile_gothras"),
                 "gothram":familydetails_serializer.data.get("suya_gothram"),
@@ -9718,7 +9763,7 @@ class GetMyProfileHoroscope(APIView):
 
             data = {
                 "personal_bthstar_id": birthstar_id,
-                "personal_bthstar_name": birthstar_name,
+                "personal_bthstar_name": star_for_viewer(models.Registration1.objects.filter(ProfileId=profile_id).values_list('Profile_state', flat=True).first(), birthstar_id, birthstar_name),
                 "personal_bth_rasi_id": rasi_id,
                 "personal_bth_rasi_name": rasi_name,
                 "personal_lagnam_didi_id": lagnam_didi_id,
@@ -12053,7 +12098,7 @@ def transform_data(original_data,my_profile_id,my_gender,source_rasi_id,source_s
         "profile_height": get_height_info(original_data.get("Profile_height")),
         "weight": None,  # You need to add this if you have this information
         "degree": degree(original_data.get("degree") if isinstance(original_data, dict) else None,original_data.get("other_degree") if isinstance(original_data, dict) else None),
-        "star": original_data.get("star"),
+        "star": star_for_viewer(profile_data.Profile_state, original_data.get("birthstar_name"), original_data.get("star")),
         # "profession": original_data.get("profession"),
         "profession": getprofession(original_data.get("profession")),
         "location": original_data.get("Profile_city"),
@@ -13446,6 +13491,12 @@ class Search_byprofile_id(APIView):
 
 
                     transformed_results = [transform_data(result,profile_id,gender,source_rasi_id,source_star_id) for result in results]
+                    # Online / Offline badge (same rule as the match list)
+                    online_map = get_online_status_map([r.get("ProfileId") for r in results])
+                    for item in transformed_results:
+                        is_online = online_map.get(item.get("profile_id"), False)
+                        item["is_online"] = is_online
+                        item["online_status"] = online_status_label(is_online)
 
                     return JsonResponse({
                         'status': 'success',
@@ -13775,7 +13826,7 @@ class My_vysassist_list(APIView):
                             "vys_verified":detail.get("Profile_verified"),
                             # "vys_height":detail.get("Profile_height"),
                             "vys_height": get_height_info(detail.get("Profile_height")),
-                            "vys_star":detail.get("star_name"),
+                            "vys_star":star_for_viewer(profile_data.Profile_state, detail.get("birthstar_name"), detail.get("star_name")),
                             "vys_profession":getprofession(detail.get("profession")),
                             "vys_city":detail.get("Profile_city"),
                             "vys_degree":get_degree(detail.get("ug_degeree")),
@@ -14287,6 +14338,14 @@ class JustRegisteredAPIView(APIView):
         users_data = []
         today = now().date()
  
+        # Optional: logged-in profile_id -> star shown in that user's language. Without it, unchanged.
+        _viewer_state = None
+        _vid = request.data.get('profile_id')
+        if _vid:
+            _vs = models.Registration1.objects.filter(ProfileId=_vid).values_list('Profile_state', flat=True).first()
+            if _vs is not None:
+                _viewer_state = str(_vs).strip()
+
         for user in recent_users:
             dob = user.Profile_dob
  
@@ -14313,7 +14372,7 @@ class JustRegisteredAPIView(APIView):
  
             if horoscope and horoscope.birthstar_name:
                 birthstar_obj = models.Birthstar.objects.filter(id=horoscope.birthstar_name).first()
-                birthstar_name = birthstar_obj.star if birthstar_obj else "Not available"
+                birthstar_name = (star_for_viewer(_viewer_state, horoscope.birthstar_name, birthstar_obj.star) if birthstar_obj else "Not available")
             else:
                 birthstar_name = "Not available"
  
@@ -15678,6 +15737,7 @@ def My_horoscope_generate(request, user_profile_id, filename="Horoscope_withbirt
 
                 star_obj = get_model_instance(models.Birthstar, horoscope.birthstar_name)
                 star_name = star_obj.star if star_obj else "Unknown"
+                star_name = star_for_viewer(login_details.Profile_state, horoscope.birthstar_name, star_name)
 
                 rasi_obj = get_model_instance(models.Rasi, horoscope.birth_rasi_name)
                 rasi_name = get_primary_sign(str(rasi_obj.name)) if rasi_obj else "Unknown"
@@ -15778,6 +15838,9 @@ def My_horoscope_generate(request, user_profile_id, filename="Horoscope_withbirt
                 birth_rasi_id = horoscope.birth_rasi_name
                 gender = login_details.Gender
                 porutham_data = models.MatchingStarPartner.get_matching_stars_pdf(birth_rasi_id, birth_star_id, gender)
+                for rows in porutham_data.values():
+                    for row in rows:
+                        row['matching_starname'] = star_for_viewer(login_details.Profile_state, row['dest_star_id'], row['matching_starname'])
 
                 def format_star_names(poruthams):
                     return ', '.join([f"{item['matching_starname']} - {item['matching_rasiname'].split('/')[0]}" for item in poruthams])
@@ -16913,6 +16976,7 @@ def My_horoscope(request, user_profile_id, filename="Horoscope_withbirthchart.pd
 
                 star_obj = get_model_instance(models.Birthstar, horoscope.birthstar_name)
                 star_name = star_obj.star if star_obj else "Unknown"
+                star_name = star_for_viewer(login_details.Profile_state, horoscope.birthstar_name, star_name)
 
                 rasi_obj = get_model_instance(models.Rasi, horoscope.birth_rasi_name)
                 rasi_name = get_primary_sign(str(rasi_obj.name)) if rasi_obj else "Unknown"
@@ -17028,6 +17092,9 @@ def My_horoscope(request, user_profile_id, filename="Horoscope_withbirthchart.pd
                 birth_rasi_id = horoscope.birth_rasi_name
                 gender = login_details.Gender
                 porutham_data = models.MatchingStarPartner.get_matching_stars_pdf(birth_rasi_id, birth_star_id, gender)
+                for rows in porutham_data.values():
+                    for row in rows:
+                        row['matching_starname'] = star_for_viewer(login_details.Profile_state, row['dest_star_id'], row['matching_starname'])
 
                 def format_star_names(poruthams):
                     return ', '.join([f"{item['matching_starname']} - {item['matching_rasiname'].split('/')[0]}" for item in poruthams])
@@ -17870,6 +17937,8 @@ def generate_porutham_pdf(request):
         # Fetch from master tables
         birth_star_from = models.Birthstar.objects.get(id=horoscope_from.birthstar_name)
         birth_star_to = models.Birthstar.objects.get(id=horoscope_to.birthstar_name)
+        birth_star_from.star = star_for_viewer(profile_from_details.Profile_state, birth_star_from.id, birth_star_from.star)
+        birth_star_to.star = star_for_viewer(profile_from_details.Profile_state, birth_star_to.id, birth_star_to.star)
         rasi_from = models.Rasi.objects.get(id=horoscope_from.birth_rasi_name)
         rasi_to = models.Rasi.objects.get(id=horoscope_to.birth_rasi_name)
         highest_education_from = models.Edupref.objects.get(RowId=education_from_details.highest_education)
@@ -19192,6 +19261,8 @@ def generate_porutham_pdf_mobile(request, profile_from, profile_to):
         # Fetch from master tables
         birth_star_from = models.Birthstar.objects.get(id=horoscope_from.birthstar_name)
         birth_star_to = models.Birthstar.objects.get(id=horoscope_to.birthstar_name)
+        birth_star_from.star = star_for_viewer(profile_from_details.Profile_state, birth_star_from.id, birth_star_from.star)
+        birth_star_to.star = star_for_viewer(profile_from_details.Profile_state, birth_star_to.id, birth_star_to.star)
         rasi_from = models.Rasi.objects.get(id=horoscope_from.birth_rasi_name)
         rasi_to = models.Rasi.objects.get(id=horoscope_to.birth_rasi_name)
         highest_education_from = models.Edupref.objects.get(RowId=education_from_details.highest_education)
@@ -21845,9 +21916,11 @@ def New_horoscope_color(request, user_profile_id, my_profile_id, filename="Horos
 
                 star_obj = get_model_instance(models.Birthstar, horoscope.birthstar_name)
                 star_name = star_obj.star if star_obj else "N/A"
+                star_name = star_for_viewer(login_my.Profile_state, horoscope.birthstar_name, star_name)
 
                 star_obj_my = get_model_instance(models.Birthstar, horoscope_my.birthstar_name)
                 star_name_my = star_obj_my.star if star_obj_my else "N/A"
+                star_name_my = star_for_viewer(login_my.Profile_state, horoscope_my.birthstar_name, star_name_my)
 
                 rasi_obj = get_model_instance(models.Rasi, horoscope.birth_rasi_name)
                 rasi_name = get_primary_sign(str(rasi_obj.name)) if rasi_obj else "N/A"
@@ -22817,9 +22890,11 @@ def New_horoscope_black(request, user_profile_id, my_profile_id, filename="Horos
 
                 star_obj = get_model_instance(models.Birthstar, horoscope.birthstar_name)
                 star_name = star_obj.star if star_obj else "N/A"
+                star_name = star_for_viewer(login_my.Profile_state, horoscope.birthstar_name, star_name)
 
                 star_obj_my = get_model_instance(models.Birthstar, horoscope_my.birthstar_name)
                 star_name_my = star_obj_my.star if star_obj_my else "N/A"
+                star_name_my = star_for_viewer(login_my.Profile_state, horoscope_my.birthstar_name, star_name_my)
 
                 rasi_obj = get_model_instance(models.Rasi, horoscope.birth_rasi_name)
                 rasi_name = get_primary_sign(str(rasi_obj.name)) if rasi_obj else "N/A"
@@ -24154,6 +24229,13 @@ class RandomGroomProfiles(APIView):
             family_details     = models.Familydetails.objects.filter(profile_id__in=profile_ids).values('profile_id', 'suya_gothram')
             gothram_map        = {f['profile_id']: f['suya_gothram'] for f in family_details}
             birthstar_mapping  = {str(b.id): b.star for b in models.Birthstar.objects.all()}
+            # Optional: ?profile_id=<logged-in> -> star in that user's language. Without it, unchanged.
+            _viewer_state = None
+            _vid = request.GET.get('profile_id')
+            if _vid:
+                _vs = models.Registration1.objects.filter(ProfileId=_vid).values_list('Profile_state', flat=True).first()
+                if _vs is not None:
+                    _viewer_state = str(_vs).strip()
 
             result = []
             for p in profiles:
@@ -24171,7 +24253,7 @@ class RandomGroomProfiles(APIView):
                     "degree":       degree_mapping.get(str(education_id_map.get(pid, "")), "N/A") or "N/A",
                     "profession":   profession_mapping.get(str(profession_id_map.get(pid, "")), "N/A") or "N/A",
                     "location":     p['Profile_city'] or "",
-                    "birth_star":   birthstar_mapping.get(str(birthstar_id_map.get(pid, "")), "N/A") or "N/A",
+                    "birth_star":   star_for_viewer(_viewer_state, birthstar_id_map.get(pid), birthstar_mapping.get(str(birthstar_id_map.get(pid, "")), "N/A")) or "N/A",
                     "gothram":      gothram_map.get(pid, "N/A") or "N/A",
                 })
 
@@ -24234,6 +24316,13 @@ class RandomBrideProfiles(APIView):
             family_details     = models.Familydetails.objects.filter(profile_id__in=profile_ids).values('profile_id', 'suya_gothram')
             gothram_map        = {f['profile_id']: f['suya_gothram'] for f in family_details}
             birthstar_mapping  = {str(b.id): b.star for b in models.Birthstar.objects.all()}
+            # Optional: ?profile_id=<logged-in> -> star in that user's language. Without it, unchanged.
+            _viewer_state = None
+            _vid = request.GET.get('profile_id')
+            if _vid:
+                _vs = models.Registration1.objects.filter(ProfileId=_vid).values_list('Profile_state', flat=True).first()
+                if _vs is not None:
+                    _viewer_state = str(_vs).strip()
 
             result = []
             for p in profiles:
@@ -24251,7 +24340,7 @@ class RandomBrideProfiles(APIView):
                     "degree":       degree_mapping.get(str(education_id_map.get(pid, "")), "N/A") or "N/A",
                     "profession":   profession_mapping.get(str(profession_id_map.get(pid, "")), "N/A") or "N/A",
                     "location":     p['Profile_city'] or "",
-                    "birth_star":   birthstar_mapping.get(str(birthstar_id_map.get(pid, "")), "N/A") or "N/A",
+                    "birth_star":   star_for_viewer(_viewer_state, birthstar_id_map.get(pid), birthstar_mapping.get(str(birthstar_id_map.get(pid, "")), "N/A")) or "N/A",
                     "gothram":      gothram_map.get(pid, "N/A") or "N/A",
                 })
 

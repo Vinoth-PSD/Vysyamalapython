@@ -10,6 +10,7 @@ from .utils import send_email_notification
 from .models import SentWithoutAddressEmailLog
 from .models import SentWithoutAddressPrintPDFLog
 from accounts.utils.round_robin_assign import assign_user_for_state
+from .star_language import series_for
 
 
 
@@ -499,6 +500,12 @@ class CustomBirthStarSerializer(serializers.ModelSerializer):
     
     def get_birth_star(self, obj):
        #return obj.star
+        # New: the language follows the profile's own state (Telangana -> Telugu, Karnataka -> Kannada,
+        # everything else -> Tamil). Used when the request carries a profile_id.
+        profile_state = self.context.get('profile_state')
+        if profile_state is not None:
+            return series_for(obj, profile_state)
+
         state_id = self.context.get('state_id')
         
         if state_id=='570':
@@ -593,6 +600,7 @@ class MatchingStarInputSerializer(serializers.Serializer):
     birth_rasi_id = serializers.IntegerField()
     birth_star_id = serializers.IntegerField()
     gender = serializers.CharField(max_length=10)
+    profile_id = serializers.CharField(required=False, allow_blank=True, allow_null=True)
 
 class MatchingStarSerializer(serializers.Serializer):
     id = serializers.IntegerField()
@@ -1738,4 +1746,3 @@ class VysassistReceivedSerializer(serializers.ModelSerializer):
     class Meta:
         model = models.Profile_vysassist
         fields = ['id','profile_from','profile_to','to_message','req_datetime','status']
-
