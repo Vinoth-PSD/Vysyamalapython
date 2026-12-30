@@ -1897,7 +1897,7 @@ class Get_palns(APIView):
                         
                     else :  #if the plan still not expired
                             try:
-                                data = models.PlanDetails.get_plan_details()
+                                data = models.PlanDetails.get_plan_details_renewal()
                                 output_serializer = serializers.PlanSerializer(data, many=True)
 
                                 grouped_data = defaultdict(list)
