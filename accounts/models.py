@@ -6056,3 +6056,19 @@ class CampaignMatchLog(models.Model):
     class Meta:
         managed = False
         db_table = 'campaign_match_logs'
+
+
+class AssignWorkCompletion(models.Model):
+    """One row = one assigned call (assign_logs.id) completed by an employee.
+    UNIQUE(assign_log_id) makes a double completion impossible."""
+    id = models.AutoField(primary_key=True)
+    assign_log_id = models.IntegerField(unique=True)
+    call_log_id = models.IntegerField(null=True, blank=True)
+    profile_id = models.CharField(max_length=50)
+    employee_id = models.IntegerField(null=True, blank=True)
+    comments = models.TextField(null=True, blank=True)
+    completed_at = models.DateTimeField()
+
+    class Meta:
+        managed = False
+        db_table = 'assign_work_completions'

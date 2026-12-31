@@ -15218,6 +15218,64 @@ def normalize_call_datetime(value):
     return ist_wall.replace(tzinfo=_dt.timezone.utc)
 
 
+
+# ---------------------------------------------------------------
+# Assigned Work: Add Call -> Particulars = "Assigned Work" completes the pending assignment
+# ---------------------------------------------------------------
+from .models import AssignWorkCompletion
+
+ASSIGNED_WORK_NAME = "Assigned Work"
+
+
+def assigned_work_particular_id():
+    return ParticularsMaster.objects.filter(particulars__iexact=ASSIGNED_WORK_NAME).values_list("id", flat=True).first()
+
+
+def find_assigned_work(profile_id, call_owner, call_log_id=None):
+    """Return (assign_log_id, error). The assignment is the profile's latest one - the same one the dashboard counts."""
+    # editing a call that already completed an assignment: keep that link
+    if call_log_id:
+        done = AssignWorkCompletion.objects.filter(call_log_id=call_log_id).first()
+        if done:
+            return done.assign_log_id, None
+    assign = (AssignLog.objects
+              .filter(call_management__profile_id=profile_id, is_deleted=0)
+              .order_by("-id").first())
+    if not assign:
+        return None, "No assigned work found for this profile."
+    if AssignWorkCompletion.objects.filter(assign_log_id=assign.id).exists():
+        return None, "No pending assigned work for this profile (already completed)."
+    try:
+        owner = int(call_owner)
+    except (TypeError, ValueError):
+        owner = None
+    if assign.assigned_to is not None and owner is not None and assign.assigned_to != owner:
+        return None, "This assigned work belongs to another employee."
+    return assign.id, None
+
+
+def complete_assigned_work(aw_id, call_log, profile_id):
+    """Mark the assignment completed by this call log. Safe to call twice (no double count)."""
+    from django.db import IntegrityError
+    aw_id = int(aw_id)
+    AssignWorkCompletion.objects.filter(call_log_id=call_log.id).exclude(assign_log_id=aw_id).delete()
+    assign = AssignLog.objects.filter(id=aw_id).first()
+    try:
+        with transaction.atomic():
+            AssignWorkCompletion.objects.get_or_create(
+                assign_log_id=aw_id,
+                defaults={
+                    "call_log_id": call_log.id,
+                    "profile_id": profile_id,
+                    "employee_id": assign.assigned_to if assign else None,
+                    "comments": call_log.comments,
+                    "completed_at": timezone.now(),
+                },
+            )
+    except IntegrityError:
+        pass
+
+
 def sync_profile_owner_from_assign(profile_id, assign_logs_qs):
     """Latest assign log -> LoginDetails.Owner_id, so the assignee's Daily Work Dashboard shows the profile."""
     latest = assign_logs_qs.filter(is_deleted=0, assigned_to__isnull=False).order_by('-assigned_date', '-id').first()
@@ -15231,6 +15289,20 @@ def save_call_management(request):
     data = request.data
     call_management_id = data.get("call_management_id", None)
     profile_id = data["profile_id"]
+
+    # Particulars = "Assigned Work": check everything BEFORE saving anything
+    _aw_pid = assigned_work_particular_id()
+    _aw_targets = {}
+    if _aw_pid:
+        for _idx, _item in enumerate(data.get("call_logs", [])):
+            if str(_item.get("particulars_id")) != str(_aw_pid):
+                continue
+            _aw_id, _err = find_assigned_work(profile_id, _item.get("call_owner"), _item.get("id"))
+            if _err:
+                return Response({"status": "failed", "message": _err}, status=400)
+            if _aw_id in _aw_targets.values():
+                return Response({"status": "failed", "message": "Only one call can complete the assigned work."}, status=400)
+            _aw_targets[_idx] = _aw_id
 
     # ------------------------------
     # 1. Create or get call_management entry
@@ -15260,7 +15332,7 @@ def save_call_management(request):
     # ------------------------------
     submitted_call_ids = []
 
-    for item in data.get("call_logs", []):
+    for _idx, item in enumerate(data.get("call_logs", [])):
         log_id = item.get("id", None)
 
         if log_id:
@@ -15279,7 +15351,17 @@ def save_call_management(request):
         log.save()
         submitted_call_ids.append(log.id)
 
-    # Delete removed call logs
+        # Particulars = Assigned Work -> mark the pending assignment completed
+        if _idx in _aw_targets:
+            complete_assigned_work(_aw_targets[_idx], log, profile_id)
+        elif log_id:
+            # an edited call that is no longer "Assigned Work" re-opens the assignment
+            AssignWorkCompletion.objects.filter(call_log_id=log.id).delete()
+
+    # Delete removed call logs (and re-open the assignment they had completed)
+    _removed = list(CallLog.objects.filter(call_management=cm).exclude(id__in=submitted_call_ids).values_list("id", flat=True))
+    if _removed:
+        AssignWorkCompletion.objects.filter(call_log_id__in=_removed).delete()
     CallLog.objects.filter(call_management=cm).exclude(id__in=submitted_call_ids).delete()
 
     # ------------------------------
@@ -15687,6 +15769,10 @@ class CallManageDeleteView(APIView):
             record.deleted_by = deleted_by
 
         record.save()
+
+        # deleting the call that completed an assigned work re-opens that work
+        if table_name == "call_logs":
+            AssignWorkCompletion.objects.filter(call_log_id=record.id).delete()
 
         return Response({
             "status": "success",
@@ -17883,6 +17969,7 @@ def get_call_management_assigned(owner_id):
         WHERE al.is_deleted = 0
           AND al.assigned_to = %s
           AND ld.status != 4
+          AND NOT EXISTS (SELECT 1 FROM assign_work_completions wc WHERE wc.assign_log_id = al.id)
           AND al.id IN (
               SELECT MAX(al2.id)
               FROM assign_logs al2

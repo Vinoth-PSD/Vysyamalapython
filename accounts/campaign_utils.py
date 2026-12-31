@@ -108,6 +108,97 @@ def build_audience(filters):
             where.append("DATE(ld.DateOfJoin) <= %s")
             params.append(str(f["reg_to"])[:10])
 
+        # ---- Marital status: ids (e.g. "1,2") or names (e.g. "Not married", "Divorce") ----
+        marital = _as_list(f.get("marital_status"))
+        if marital:
+            ids = [m for m in marital if m.isdigit()]
+            names = [m.lower() for m in marital if not m.isdigit()]
+            parts = []
+            if ids:
+                parts.append("ld.Profile_marital_status IN (%s)" % ",".join(["%s"] * len(ids)))
+                params += ids
+            if names:
+                parts.append(
+                    "EXISTS (SELECT 1 FROM maritalstatusmaster ms WHERE ms.StatusId = ld.Profile_marital_status "
+                    "AND LOWER(ms.MaritalStatus) IN (%s))" % ",".join(["%s"] * len(names)))
+                params += names
+            where.append("(" + " OR ".join(parts) + ")")
+
+        # ---- Location: state (ids or names) and city (text, partial match, several allowed) ----
+        states = _as_list(f.get("state"))
+        if states:
+            ids = [x for x in states if x.isdigit()]
+            names = [x.lower() for x in states if not x.isdigit()]
+            parts = []
+            if ids:
+                parts.append("ld.Profile_state IN (%s)" % ",".join(["%s"] * len(ids)))
+                params += ids
+            if names:
+                parts.append(
+                    "EXISTS (SELECT 1 FROM masterstate st WHERE st.id = ld.Profile_state "
+                    "AND LOWER(st.name) IN (%s))" % ",".join(["%s"] * len(names)))
+                params += names
+            where.append("(" + " OR ".join(parts) + ")")
+        cities = _as_list(f.get("city"))
+        if cities:
+            where.append("(" + " OR ".join(["LOWER(ld.Profile_city) LIKE %s"] * len(cities)) + ")")
+            params += [f"%{c.lower()}%" for c in cities]
+
+        # ---- Plan category: plan ids (e.g. "1,14,2") or plan names (e.g. "Gold", "Gold Plus") ----
+        plans = _as_list(f.get("plan_ids")) or _as_list(f.get("plans"))
+        if plans:
+            ids = [x for x in plans if x.isdigit()]
+            names = [x.lower() for x in plans if not x.isdigit()]
+            parts = []
+            if ids:
+                parts.append("ld.Plan_id IN (%s)" % ",".join(["%s"] * len(ids)))
+                params += ids
+            if names:
+                parts.append("LOWER(pl.plan_name) IN (%s)" % ",".join(["%s"] * len(names)))
+                params += names
+            where.append("(" + " OR ".join(parts) + ")")
+
+        # ---- Family status: ids from masterfamilystatus (e.g. "1,2") ----
+        if _as_list(f.get("family_status")):
+            ids = [x for x in _as_list(f.get("family_status")) if x.isdigit()]
+            if ids:
+                where.append(
+                    "EXISTS (SELECT 1 FROM profile_familydetails pf WHERE pf.profile_id = ld.ProfileId "
+                    "AND pf.family_status IN (%s))" % ",".join(["%s"] * len(ids)))
+                params += ids
+            else:
+                where.append("1 = 0")
+
+        # ---- Education & profession: company, business (partial text), annual income range (ids) ----
+        edu, edu_params = [], []
+        for column in ("company_name", "business_name"):
+            text = str(f.get(column) or "").strip()
+            if text:
+                edu.append(f"INSTR(LOWER(pe.{column}), %s) > 0")
+                edu_params.append(text.lower())
+        # highest education: ids are mastereducation.RowId (e.g. "1,2")
+        if _as_list(f.get("highest_education")):
+            ids = [x for x in _as_list(f.get("highest_education")) if x.isdigit()]
+            if ids:
+                edu.append("pe.highest_education IN (%s)" % ",".join(["%s"] * len(ids)))
+                edu_params += ids
+            else:
+                edu.append("1 = 0")
+        income_min = str(f.get("min_annual_income") or "").strip()
+        income_max = str(f.get("max_annual_income") or "").strip()
+        if income_min.isdigit() or income_max.isdigit():
+            edu.append("CAST(pe.anual_income AS UNSIGNED) > 0")
+        if income_min.isdigit():
+            edu.append("CAST(pe.anual_income AS UNSIGNED) >= %s")
+            edu_params.append(int(income_min))
+        if income_max.isdigit():
+            edu.append("CAST(pe.anual_income AS UNSIGNED) <= %s")
+            edu_params.append(int(income_max))
+        if edu:
+            where.append("EXISTS (SELECT 1 FROM profile_edudetails pe WHERE pe.profile_id = ld.ProfileId AND "
+                         + " AND ".join(edu) + ")")
+            params += edu_params
+
         stars = _as_list(f.get("stars"))
         if stars:
             where.append(
@@ -487,6 +578,32 @@ def get_new_profile_matches(new_profile_id, scenario):
     return matches, None
 
 
+BELL_TYPE = "new_profile_match"
+
+
+def _create_bells(new_profile_id, scenario, logs, resend):
+    """In-app bell for every ticked person (with or without a push token). Reuses profile_notifications."""
+    from authentication.models import Profile_notification
+
+    have = set()
+    # a retry after a failed push (same match type) must not add the same bell twice
+    retry = [] if resend else [
+        i for i, lg in _last_log_map(new_profile_id, scenario, [lg["recipient_id"] for lg in logs]).items()
+        if lg.status == "failed"]
+    if retry:
+        have = set(Profile_notification.objects.filter(
+            from_profile_id=new_profile_id, notification_type=BELL_TYPE,
+            profile_id__in=retry,
+        ).values_list("profile_id", "to_message"))
+
+    Profile_notification.objects.bulk_create([
+        Profile_notification(profile_id=lg["recipient_id"], from_profile_id=new_profile_id,
+                             notification_type=BELL_TYPE, message_titile=lg["title"],
+                             to_message=lg["message"], is_read=False, is_clear=0)
+        for lg in logs if (lg["recipient_id"], lg["message"]) not in have
+    ])
+
+
 def send_new_profile_push(new_profile_id, scenario, recipient_ids, message=None, title=None,
                           sent_by=None, resend=False):
     """Manual push to the ticked matches only. Always writes one campaign_match_logs row per person tried."""
@@ -528,6 +645,12 @@ def send_new_profile_push(new_profile_id, scenario, recipient_ids, message=None,
             "data": {"type": "new_profile_match", "new_profile_id": new_profile_id, "scenario": scenario},
         }))
 
+    # bell goes to everybody ticked; for people without a token it is their only notification
+    _create_bells(new_profile_id, scenario, logs, resend)
+    for lg in logs:
+        if lg["status"] == "not_sent":
+            lg.update(status="sent", error="Bell only (no push token)")
+
     for start in range(0, len(to_send), EXPO_BATCH_SIZE):
         batch = to_send[start:start + EXPO_BATCH_SIZE]
         results = send_expo_batch([m for _, m in batch])
@@ -549,6 +672,7 @@ def send_new_profile_push(new_profile_id, scenario, recipient_ids, message=None,
         "sent": _count("sent"),
         "failed": _count("failed"),
         "not_sent_no_token": _count("not_sent"),
+        "bell_only": len(logs) - len(to_send),
         "skipped_already_notified": already,
         "ignored_not_in_match_list": not_a_match,
         "results": [{"profile_id": lg["recipient_id"], "status": lg["status"], "error": lg["error"]} for lg in logs],
